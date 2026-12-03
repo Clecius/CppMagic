@@ -2,37 +2,51 @@
 # coding=utf-8
 
 #+-------
-#| CppMagic - Deoclecio Freire 2019-2023
+#| CppMagic - Deoclecio Freire 2019-2026
 #|
-#| A Python 3 script to help build C/C++ project cross-platform using whatever desired simple editor.
+#| A lightweight Python 3 build helper for cross-platform C/C++ projects —
+#|   designed to work with any simple text editor or Visual Studio Code,
+#|   without heavy build-system boilerplate.
 #|
 #| https://github.com/Clecius/CppMagic.git
 #|
 
 # pylint: disable=E1101
 
-VERSION = '0.9.995'
+VERSION = '1.1.0'
 
 import platform
 import os
 import sys
 import shutil
 import argparse
-import pkgutil
-clrma = pkgutil.find_loader('colorama')
+import hashlib
+import shutil
+import importlib.util
+clrma = importlib.util.find_spec('colorama')
 if clrma:
   from colorama import init
   init(autoreset=True)
   from colorama import Fore, Back, Style
+else:
+  class _ColorStub(object):
+    def __getattr__(self, name):
+      return ''
+  Fore = Back = Style = _ColorStub()
 import json
 import fnmatch
 import glob
 import http.server
 import socketserver
 import webbrowser
-from subprocess import PIPE, Popen
-from threading import Thread
+import time
+import xml.etree.ElementTree as ET
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
+from subprocess import PIPE, Popen, run as subprocess_run
+from threading import Lock
 from timeit import default_timer as timer
+from pathlib import Path
+
 
 # === Magic Behavior ===
 RSlash = True # Use right slash in Windows
@@ -58,6 +72,7 @@ MODE_MSVC = 'msvc'
 MODE_GCC = 'gcc'
 MODE_CLANG = 'clang'
 MODE_EMCC = 'emcc'
+MODE_ANDROID = 'android'
 
 ENV_SIMPLE = 'simple'
 ENV_VSCODE = 'vscode'
@@ -86,6 +101,7 @@ RUN = 'run'
 CWD = 'cwd'
 ARGS = 'args'
 
+JENV = 'env'
 JVAR = 'var'
 IMPORT = 'import'
 TOOL_DIR = 'tool_dir'
@@ -105,6 +121,7 @@ X64 = 'x64'
 ARM = 'arm'
 ARM64 = 'arm64'
 WASM = 'wasm'
+ANDROID = 'android'
 DEBUG = 'debug'
 RELEASE = 'release'
 PREPROC = 'preprocessor'
@@ -115,12 +132,15 @@ AR = 'ar'
 RANLIB = 'ranlib'
 MODULES = 'modules'
 PKGCONF = 'pkg-config'
+LIBC = 'libc'
+JAVAC = 'javac'
 
 MSVC_CFG = 'msvc.json'
 MSVC_RUN = 'msvc.bat'
 MSVC_CPL = 'msvc-cpl.par'
 MSVC_LNK = 'msvc-lnk.par'
 MSVC_HDR = 'msvc-header.json'
+FLAGS_FP = 'flags'  # fingerprint of compile flags in *-header.json
 
 GCC_CFG = 'gcc.json'
 GCC_GCC = 'gcc-gcc.par'
@@ -139,6 +159,35 @@ EMCC_LCC = 'emcc-lcc.par'
 EMCC_LPP = 'emcc-lpp.par'
 EMCC_LNK = 'emcc-lnk.par'
 EMCC_HDR = 'emcc-header.json'
+
+
+ANDROID_ENV = 'android'
+
+AE_HOME = 'Home'
+AE_BUILD_TOOLS = 'BuildTools'
+AE_PLATFORM = 'Platform'
+AE_NDK = 'NDK'
+AE_GLUE = 'Glue'
+AE_ABI = 'ABI'
+AE_API_LEVEL = 'APILevel'
+AE_SDK_VERSION = 'SDKVersion'
+AE_RESOURCES = 'Resources'
+AE_KEYSTOR = 'KeyStore'
+AE_KEY_ALIAS = 'KeyAlias'
+AE_KEY_PASSWD = 'KeyPassword'
+AE_LOGCAT = 'Logcat'
+
+AT_AAPT = 'aapt2'
+AT_D8 = 'd8'
+AT_ZIPALIGN = 'zipalign'
+AT_APKSIGNER = 'apksigner'
+
+ANDROID_CFG = 'android.json'
+ANDROID_LCC = 'android-lcc.par'
+ANDROID_LPP = 'android-lpp.par'
+ANDROID_LNK = 'android-lnk.par'
+ANDROID_HDR = 'android-header.json'
+
 
 BuildCmd = []
 BuildDef = []
@@ -164,6 +213,22 @@ RunDir = ""
 OutFile = ""
 IntDir = ""
 PubDir = ""
+Jobs = 1  # parallel compile workers (set from -J/--jobs)
+
+AndroidHome: str | None = None
+AndroidBuildTools: str | None = None
+AndroidPlatform: str | None = None
+AndroidNDK: str | None = None
+AndroidGlue: str | None = None
+AndroidABI: str | None = None
+AndroidAPILevel: str | None = None
+AndroidSDKVersion: str | None = None
+AndroidResources: str | None = None
+AndroidKeyStore: str | None = None
+AndroidKeyAlias: str | None = None
+AndroidKeyPassword: str | None = None
+AndroidLogcatOpt: str | None = None
+AndroidAdbPath: str | None = None
 
 MainCPP = """#include <iostream>
 int main(int argc, char *argv[])
@@ -203,23 +268,26 @@ def FixSlash(value, force = None):
   else:
     V = V.replace('/', '\\')
   if platform.system() == 'Windows' and (V[1] == ':'):
-    # Life obligation: Work around to fix other's bullshit.
     # Capital drive letter on windows.
     V = '{0}{1}'.format(V[0].upper(),V[1:])
   return V
 
 def FullMergeDict(D1, D2):
-  for key, value in D1.items():
+  """Merge D2 into D1. Dicts recurse; lists extend; scalars: later (D2) wins."""
+  for key, value in list(D1.items()):
     if key in D2:
-      if type(value) is dict:
+      if isinstance(value, dict) and isinstance(D2[key], dict):
         FullMergeDict(D1[key], D2[key])
-      else:
-        if type(value) in (int, float, str):
+      elif isinstance(value, list) or isinstance(D2[key], list):
+        if not isinstance(value, list):
           D1[key] = [value]
-        if type(D2[key]) is list:
+        if isinstance(D2[key], list):
           D1[key].extend(D2[key])
         else:
           D1[key].append(D2[key])
+      else:
+        # Both scalars (str/int/float/bool/None): imported config wins
+        D1[key] = D2[key]
   for key, value in D2.items():
     if key not in D1:
       D1[key] = value
@@ -229,23 +297,56 @@ def Mkd(value):
     os.makedirs(value)
   return value
 
-def OsCmd(cmd, wait = True):
+def OsCmd(cmd, wait=True, cwd=None):
+  """Run a command.
+
+  - cmd as list/tuple: exec without shell (preferred).
+  - cmd as str: legacy shell path (MSVC vcvars chains, ListHeader, etc.).
+  - wait=False: fire-and-forget (returns 0 immediately).
+  """
   global OsResp
   global OsOut
   global OsError
   OsResp = ''
   OsOut = ''
   OsError = ''
+  if isinstance(cmd, (list, tuple)):
+    if not wait:
+      try:
+        Popen(list(cmd), cwd=cwd)
+      except OSError as e:
+        OsError = str(e)
+        OsResp = OsError
+        return 1
+      return 0
+    try:
+      r = subprocess_run(list(cmd), capture_output=True, text=True,
+                         encoding='utf-8', errors='replace', cwd=cwd)
+      OsOut = r.stdout or ''
+      OsError = r.stderr or ''
+      if OsError:
+        OsResp = OsOut + ('\n' if OsOut else '') + OsError
+      else:
+        OsResp = OsOut
+      return r.returncode if r.returncode is not None else 0
+    except OSError as e:
+      OsError = str(e)
+      OsResp = OsError
+      return 1
+  # String command via interactive shell (MSVC / multi-statement)
   Posix = 'posix' in sys.builtin_module_names
-  Shell = ''
   if Posix:
     Shell = '/bin/sh'
-    OsProc = Popen(Shell, shell=True, encoding='utf-8', bufsize=-1, close_fds=Posix, stdout=PIPE, stderr=PIPE, stdin=PIPE)
+    OsProc = Popen(Shell, shell=True, encoding='utf-8', bufsize=-1, close_fds=Posix,
+                   stdout=PIPE, stderr=PIPE, stdin=PIPE, cwd=cwd)
   else:
     Shell = 'cmd.exe'
-    OsProc = Popen(Shell, shell=True, universal_newlines=True, bufsize=-1, close_fds=Posix, stdout=PIPE, stderr=PIPE, stdin=PIPE)
+    OsProc = Popen(Shell, shell=True, universal_newlines=True, bufsize=-1, close_fds=Posix,
+                   stdout=PIPE, stderr=PIPE, stdin=PIPE, cwd=cwd)
   if wait:
     OsOut, OsError = OsProc.communicate(cmd)
+    OsOut = OsOut or ''
+    OsError = OsError or ''
     if len(OsError) > 0:
       OsResp = OsOut + '\n' + OsError
     else:
@@ -254,7 +355,13 @@ def OsCmd(cmd, wait = True):
     OsProc.stdin.write(cmd)
     OsProc.stdin.flush()
   Ret = OsProc.returncode
-  return Ret
+  return Ret if Ret is not None else 0
+
+def OsListText(text, showerrors):
+  """Colorize and print compiler output from a string (thread-safe print path)."""
+  global OsResp
+  OsResp = text if text is not None else ''
+  OsList(showerrors)
 
 def OsList(showerrors):
   global DumpMsgLst
@@ -345,6 +452,7 @@ def which(pgm):
 
 
 def LoadJson(file):
+  """Load JSON, allowing full-line // comments (simple JSONC)."""
   with open(file) as J:
     lines = J.readlines()
   JText = ''
@@ -354,7 +462,11 @@ def LoadJson(file):
       p = t.find('//')
       if not p == 0:
         JText += t
-  return json.loads(JText)
+  try:
+    return json.loads(JText)
+  except json.JSONDecodeError as e:
+    print(Fore.RED + 'JSON error in {0}: {1}'.format(file, e))
+    return {}
 
 def MsvcDiscover():
   BinPath = {}
@@ -513,15 +625,20 @@ def MacroResolve(data):
     if E >= 0:
       Id = Ret[B+2:E].lower()
       Value = ''
-      if Id[:4] == JVAR + ':':
+      if Id[:4] == JVAR + ':': # Variables
         Id = Ret[B+2:E][4:]
         Value = JVar.get(Id, '')
-        if len(Value) > 0:
+        if Value:
           if Id[-3:].lower() == 'dir':
             Value = FixSlash(Value) + ('/' if RSlash else os.path.sep)
         else:
-          Value = '{var:?}'
-      else:
+          Value = f'{{var:?{Id}?}}'
+      elif Id[:4] == JENV + ':': # SO Environment Variables
+        Id = Ret[B+2:E][4:]
+        Value = os.getenv(Id, '')
+        if not Value:
+          Value = f'{{env:?{Id}?}}'
+      else: # Internal Variables
         if Id == 'command':
           Value = Command
         elif Id == 'mode':
@@ -530,6 +647,8 @@ def MacroResolve(data):
           Value = Platform
         elif Id == 'configuration':
           Value = Configuration
+        elif Id == 'machine':
+          Value = platform.system().lower() + '-' + platform.machine().lower()
         elif Id == 'system':
           Value = platform.system().lower()
         elif Id == 'host':
@@ -550,13 +669,53 @@ def MacroResolve(data):
           Value = IntDir
         elif Id == 'projectname':
           Value = ProjectName
+        elif Id == 'libc':
+          libc_info = platform.libc_ver()
+          Value = libc_info[0] + '_' + libc_info[1]
         elif Id == 'sep':
           Value = os.path.sep
+
+        if Mode == MODE_ANDROID:
+          if Id == 'clangabi':
+            Value = '!NO_ABI!'
+            if AndroidABI == 'arm64-v8a':
+              Value = 'aarch64-linux-android'
+            elif AndroidABI == 'armeabi-v7a':
+              Value = 'armv7a-linux-androideabi'
+            elif AndroidABI == 'x86_64':
+              Value = 'x86_64-linux-android'
+            elif AndroidABI == 'x86':
+              Value = 'i686-linux-android'
+          elif Id == 'ahome' or Id == 'androidhome':
+            Value = AndroidHome
+          elif Id == 'abuildtools' or Id == 'androidbuildtools':
+            Value = AndroidBuildTools
+          elif Id == 'aplatform' or Id == 'androidplatform':
+            Value = AndroidPlatform
+          elif Id == 'andk' or Id == 'androidndk':
+            Value = AndroidNDK
+          elif Id == 'aglue' or Id == 'androidglue':
+            Value = AndroidGlue
+          elif Id == 'aabi' or Id == 'androidabi':
+            Value = AndroidABI
+          elif Id == 'aapilevel' or Id == 'androidapilevel':
+            Value = AndroidAPILevel
+          elif Id == 'asdkversion' or Id == 'androidsdkversion':
+            Value = AndroidSDKVersion
+          elif Id == 'aresources' or Id == 'androidresources':
+            Value = AndroidResources
+          elif Id == 'akeystore' or Id == 'androidkeystore':
+            Value = AndroidKeyStore
+          elif Id == 'akeyalias' or Id == 'androidkeyalias':
+            Value = AndroidKeyAlias
+          elif Id == 'akeypassword' or Id == 'androidkeypassword':
+            Value = AndroidKeyPassword
+
         if Value and len(Value) > 0:
           if Id[-3:] == 'dir':
             Value = FixSlash(Value) + ('/' if RSlash else os.path.sep)
         else:
-          Value = '{?}'
+          Value = '{?' + Id + '?}'
       Ret = Ret[:B] + Value + Ret[E+1:]
       B = Ret.find('${')
     else:
@@ -604,7 +763,341 @@ def ProcessJVar(data):
   if data.get(JVAR, {}):
     for k, v in data[JVAR].items():
       if type(v) is str:
-        JVar[k] = v
+        JVar[k] = MacroResolve(v)
+
+def WriteLibFlag(stream, v):
+  """Write a library entry for Unix-like linkers. Pass-through raw -flags."""
+  v = v.strip()
+  if not v:
+    return
+  if v.startswith('-'):
+    stream.write('{0} '.format(v))
+  else:
+    stream.write('-l{0} '.format(MacroResolve(v)))
+
+def IsStaticLib(data):
+  if data.get(COMMON, {}) and (GENLIB in data[COMMON]):
+    return True
+  if data.get(Platform, {}) and data[Platform].get(Configuration, {}) and (GENLIB in data[Platform][Configuration]):
+    return True
+  return False
+
+def NormalizeUnixStaticLib(outfile):
+  """Ensure static library path is libNAME.a; remove existing file if present."""
+  if os.path.isfile(outfile):
+    os.remove(outfile)
+  if not outfile.lower().endswith('.a'):
+    outfile += '.a'
+  Of = os.path.basename(outfile)
+  Op = os.path.dirname(outfile)
+  if Of.lower()[:3] != 'lib':
+    Of = 'lib' + Of
+  return os.path.join(Op, Of)
+
+def WriteUnixCompileFlags(stream, data, compiler, pkgcfg, emcc_settings=False):
+  """Write shared compile flags (no -c, no sources) for GCC/Clang/EMCC response files."""
+  if data.get(COMMON, {}):
+    if data[COMMON].get(COMPILE, {}):
+      for v in data[COMMON][COMPILE].get(COMMON, {}) or []:
+        stream.write('{0} '.format(MacroResolve(str(v).strip())))
+      for v in data[COMMON][COMPILE].get(compiler, {}) or []:
+        stream.write('{0} '.format(MacroResolve(str(v).strip())))
+    if emcc_settings and data[COMMON].get(SETTINGS, {}):
+      for v in data[COMMON][SETTINGS].get(COMMON, {}) or []:
+        stream.write('-s {0} '.format(MacroResolve(str(v).strip())))
+      for v in data[COMMON][SETTINGS].get(compiler, {}) or []:
+        stream.write('-s {0} '.format(MacroResolve(str(v).strip())))
+  if data.get(Platform, {}) and data[Platform].get(Configuration, {}):
+    cfg = data[Platform][Configuration]
+    if cfg.get(COMPILE, {}):
+      for v in cfg[COMPILE].get(COMMON, {}) or []:
+        stream.write('{0} '.format(MacroResolve(str(v).strip())))
+      for v in cfg[COMPILE].get(compiler, {}) or []:
+        stream.write('{0} '.format(MacroResolve(str(v).strip())))
+    if emcc_settings and cfg.get(SETTINGS, {}):
+      for v in cfg[SETTINGS].get(COMMON, {}) or []:
+        stream.write('-s {0} '.format(MacroResolve(str(v).strip())))
+      for v in cfg[SETTINGS].get(compiler, {}) or []:
+        stream.write('-s {0} '.format(MacroResolve(str(v).strip())))
+  if pkgcfg.get('Bld'):
+    for v in pkgcfg['Bld']:
+      stream.write('{0} '.format(v))
+  for v in BuildDef:
+    stream.write('-D"{0}" '.format(v.strip()))
+  if pkgcfg.get('Pre'):
+    for v in pkgcfg['Pre']:
+      stream.write('-D{0} '.format(v))
+  for v in BuildInc:
+    stream.write('-I"{0}" '.format(v.strip()))
+  if pkgcfg.get('Inc'):
+    for v in pkgcfg['Inc']:
+      stream.write('-I{0} '.format(v))
+
+def _compile_one_unix(compiler_bin, flags_file, obj, src, use_pipe, cwd):
+  """Worker: compile one TU without touching OsCmd globals (thread-safe)."""
+  cmd = [compiler_bin]
+  if use_pipe:
+    cmd.append('--pipe')
+  cmd.extend(['-c', '@' + flags_file, '-o', obj, src])
+  try:
+    r = subprocess_run(cmd, capture_output=True, text=True,
+                       encoding='utf-8', errors='replace', cwd=cwd)
+    out = r.stdout or ''
+    err = r.stderr or ''
+    text = out + (('\n' + err) if err else '')
+    return src, r.returncode if r.returncode is not None else 0, text
+  except OSError as e:
+    return src, 1, str(e)
+
+def CompileUnixSources(compiler_bin, flags_file, sources, lstobj, use_pipe=True, jobs=None):
+  """Compile each source with explicit -o. Parallel when jobs > 1."""
+  if jobs is None:
+    jobs = Jobs
+  work = []
+  for s in sources:
+    o = lstobj.get(s)
+    if o:
+      work.append((s, o))
+  if not work:
+    return 0
+  cwd = os.getcwd()
+  Ok = 0
+  if jobs <= 1 or len(work) == 1:
+    for s, o in work:
+      src, code, text = _compile_one_unix(compiler_bin, flags_file, o, s, use_pipe, cwd)
+      OsListText(text, True)
+      if code != 0:
+        return code
+    return 0
+  # Parallel: print results as they finish; stop submitting on first failure
+  print(Fore.CYAN + '  (parallel jobs: {0})'.format(jobs))
+  print_lock = Lock()
+  Ok = 0
+  with ThreadPoolExecutor(max_workers=jobs) as pool:
+    futures = {
+      pool.submit(_compile_one_unix, compiler_bin, flags_file, o, s, use_pipe, cwd): s
+      for s, o in work
+    }
+    for fut in as_completed(futures):
+      if fut.cancelled():
+        continue
+      try:
+        src, code, text = fut.result()
+      except CancelledError:
+        continue
+
+      with print_lock:
+        if text and text.strip():
+          print(Fore.RESET + '--- ' + src)
+          OsListText(text, True)
+        if code != 0 and Ok == 0:          # registra só o primeiro erro
+          Ok = code
+          # Cancela apenas os que ainda não começaram
+          for f in futures:
+            if not f.done():
+              f.cancel()
+  return Ok
+
+def BuildCompileCommandEntries(compiler_bin, flags_file, lstobj, use_pipe=True):
+  """Build compile_commands.json entries for clangd / VS Code."""
+  flags = ''
+  if flags_file and os.path.isfile(flags_file):
+    with open(flags_file, 'r') as f:
+      flags = f.read().strip()
+  pipe = '--pipe ' if use_pipe else ''
+  entries = []
+  directory = ProjectDir if ProjectDir else os.getcwd()
+  for src, obj in sorted(lstobj.items()):
+    # Expand @flags into the command line so tools without response-file support work
+    cmd = '"{0}" {1}-c {2} -o "{3}" "{4}"'.format(compiler_bin, pipe, flags, obj, src)
+    entries.append({
+      'directory': directory,
+      'command': cmd,
+      'file': src,
+      'output': obj
+    })
+  return entries
+
+def WriteCompileCommands(entries, merge=True):
+  """Write compile_commands.json at project root (merged by file path)."""
+  if not entries:
+    return
+  path = FixSlash(os.path.join(ProjectDir, 'compile_commands.json'))
+  existing = []
+  if merge and os.path.isfile(path):
+    try:
+      existing = json.load(open(path))
+      if not isinstance(existing, list):
+        existing = []
+    except (json.JSONDecodeError, OSError):
+      existing = []
+  by_file = {}
+  for e in existing:
+    if isinstance(e, dict) and e.get('file'):
+      by_file[e['file']] = e
+  for e in entries:
+    by_file[e['file']] = e
+  merged = [by_file[k] for k in sorted(by_file.keys())]
+  try:
+    with open(path, 'w') as f:
+      json.dump(merged, f, indent=2)
+    # Also keep a copy next to temp artifacts for this mode
+    if TmpDir:
+      Mkd(TmpDir)
+      with open(FixSlash(os.path.join(TmpDir, 'compile_commands.json')), 'w') as f:
+        json.dump(entries, f, indent=2)
+  except OSError as e:
+    print(Fore.YELLOW + 'Could not write compile_commands.json: ' + str(e))
+
+def RunOutput(data, outfile):
+  """Execute build product using run.cwd / run.args from project config."""
+  if not outfile or not os.path.exists(outfile):
+    print(Fore.RED + 'Output file not found to run: ' + str(outfile))
+    return 1
+  cwd = RunDir if RunDir else OutDir
+  run_args = []
+  if data and data.get(RUN, {}):
+    rcwd = data[RUN].get(CWD, '')
+    if rcwd:
+      cwd = FixSlash(MacroResolve(rcwd))
+    for a in data[RUN].get(ARGS, []) or []:
+      run_args.append(MacroResolve(str(a)))
+  if not cwd or not os.path.isdir(cwd):
+    cwd = os.path.dirname(outfile) or ProjectDir
+  print(Fore.MAGENTA + 'Running...')
+  print(Fore.CYAN + outfile + ((' ' + ' '.join(run_args)) if run_args else ''))
+  print(Fore.RESET + '  cwd: ' + cwd)
+  try:
+    cmd = [outfile] + run_args
+    r = subprocess_run(cmd, cwd=cwd)
+    return r.returncode if r.returncode is not None else 0
+  except OSError as e:
+    print(Fore.RED + 'Failed to run: ' + str(e))
+    return 1
+
+def ValidateConfig(data):
+  """fatals and warnings for common config issues."""
+  global PrjJsonLoaded
+  if not PrjJsonLoaded:
+    print(Fore.RED + 'Cannot proceed without a project configuration file.' + Fore.RESET)
+    return False
+
+  src = data.get(SOURCE, {}) or {}
+  c_list = src.get('c', []) or []
+  cpp_list = src.get('cpp', []) or []
+  if not c_list and not cpp_list:
+    print(Fore.RED + 'No source files listed in configuration.')
+    return False
+
+  if TOOL_DIR in data:
+    tools = data.get(TOOL_DIR, {}) or {}
+    missing_tools = []
+    for k, v in tools.items():
+      if v and isinstance(v, str):
+        tools[k] = FixSlash(MacroResolve(v))
+        if not os.path.isfile(tools[k]):
+          missing_tools.append('{0}={1}'.format(k, tools[k]))
+    if missing_tools:
+      print(Fore.YELLOW + 'Warning: tool path(s) not found:')
+      for t in missing_tools:
+        print(Fore.YELLOW + '  ' + t)
+  else:
+    print (Fore.WHITE + Back.RED + 'Missing building tools!')
+    return False
+
+  for inc in data.get(INCLUDE, []) or []:
+    if not isinstance(inc, str):
+      continue
+    p = FixSlash(MacroResolve(inc.strip()))
+    if p and not os.path.isdir(p):
+      print(Fore.YELLOW + 'Warning: include path not found: ' + p)
+  for ld in data.get(LIB_DIR, []) or []:
+    if not isinstance(ld, str):
+      continue
+    p = FixSlash(MacroResolve(ld.strip()))
+    if p and not os.path.isdir(p):
+      print(Fore.YELLOW + 'Warning: library path not found: ' + p)
+
+  return True
+
+def WriteGenlibModules(stream, data, mod_list, obj_link):
+  """Resolve genlib module list (.o / .a) into link response file entries."""
+  ModSeek = [IntDir]
+  if data.get(LIB_DIR, {}):
+    for v in data[LIB_DIR]:
+      ModSeek.append(FixSlash(MacroResolve(v.strip())))
+  for Ml in mod_list:
+    MOk = False
+    for Ms in ModSeek:
+      Mfile = os.path.join(Ms, Ml)
+      if os.path.isfile(Mfile):
+        if Mfile.endswith('.a'):
+          ADir = os.path.join(IntDir, Ml)
+          if os.path.exists(ADir):
+            shutil.rmtree(ADir)
+          Mkd(ADir)
+          CDir = os.path.abspath(os.getcwd())
+          os.chdir(ADir)
+          ar_bin = BuildCmd[2] if len(BuildCmd) > 2 and BuildCmd[2] else AR
+          if OsCmd('"{0}" x {1}'.format(ar_bin, Mfile)) == 0:
+            if OsCmd('"{0}" t {1}'.format(ar_bin, Mfile)) == 0:
+              for o in OsResp.split('\n'):
+                if len(o) > 0:
+                  MExt = os.path.join(ADir, o)
+                  if os.path.isfile(MExt):
+                    stream.write('{0} '.format(MExt))
+                  else:
+                    print(Fore.YELLOW + 'Bad module [' + o + "] extracted from " + Ml + " !")
+          os.chdir(CDir)
+        else:
+          stream.write('{0} '.format(Mfile))
+        MOk = True
+        break
+      else:
+        for Ol in obj_link:
+          if Ol == Mfile:
+            stream.write('{0} '.format(Mfile))
+            MOk = True
+            break
+        if MOk:
+          break
+    if not MOk:
+      print(Fore.YELLOW + 'Module [' + Ml + "] not found!")
+
+def ObjectFilePath(source, objext, stem_counts):
+  """Unique object path under IntDir. Keeps basename when unique among TUs."""
+  base = os.path.basename(source)
+  stem = base[:base.rfind('.')] if '.' in base else base
+  if stem_counts.get(stem, 0) <= 1:
+    name = stem + objext
+  else:
+    digest = hashlib.md5(FixSlash(source).encode('utf-8')).hexdigest()[:8]
+    name = '{0}.{1}{2}'.format(stem, digest, objext)
+  return FixSlash(os.path.join(IntDir, name))
+
+def BuildFlagsFingerprint(data):
+  """Fingerprint of defines, includes and compile flags for incremental rebuild."""
+  parts = []
+  for v in BuildDef:
+    parts.append('D:' + str(v))
+  for v in BuildInc:
+    parts.append('I:' + str(v))
+  def add_compile(section):
+    if not section:
+      return
+    comp = section.get(COMPILE, {})
+    if isinstance(comp, dict):
+      for k in (COMMON, GCC, GPP, LCC, LPP, ECC, EPP):
+        for fl in comp.get(k, []) or []:
+          parts.append('C:{0}:{1}'.format(k, fl))
+    elif isinstance(comp, list):
+      for fl in comp:
+        parts.append('C:' + str(fl))
+  if data.get(COMMON):
+    add_compile(data[COMMON])
+  if data.get(Platform) and data[Platform].get(Configuration):
+    add_compile(data[Platform][Configuration])
+  return hashlib.sha256('\n'.join(parts).encode('utf-8')).hexdigest()[:16]
 
 def ListHeader(data, source, ccpp, object):
   Ret = []
@@ -635,7 +1128,7 @@ def ListHeader(data, source, ccpp, object):
               if D.find(B) == 0:
                 Ret.append(l)
                 break
-  elif Mode == MODE_GCC:
+  elif Mode in (MODE_GCC, MODE_CLANG, MODE_EMCC):
     for v in BuildDef:
       Ppd += '-D"{0}" '.format(v)
     for v in BuildInc:
@@ -645,6 +1138,8 @@ def ListHeader(data, source, ccpp, object):
       BCmd = BuildCmd[0]
     else:
       BCmd = BuildCmd[1]
+    if not BCmd:
+      return Ret
     Cmd = '"{0}" -c -MM {1} {2} {3}\n'.format(BCmd, Ppd, Inc, source)
     OsCmd(Cmd)
     S = 0
@@ -672,7 +1167,10 @@ def ListHeader(data, source, ccpp, object):
           break
   return Ret
 
-def ListSource(data, rebuild, lstcomp, lstlink):
+def ListSource(data, rebuild, lstcomp, lstlink, lstobj=None):
+  """Fill lstcomp (sources to compile), lstlink (object paths), optional lstobj map."""
+  if lstobj is None:
+    lstobj = {}
   SrcCode = {}
   ObjExt = ''
   HdrFile = ''
@@ -688,11 +1186,14 @@ def ListSource(data, rebuild, lstcomp, lstlink):
   elif Mode == MODE_EMCC:
     ObjExt = '.o'
     HdrFile = EMCC_HDR
+  elif Mode == MODE_ANDROID:
+    ObjExt = '.o'
+    HdrFile = ANDROID_HDR
   if data.get(SOURCE, {}):
     for v in data[SOURCE].get('c', []):
       Sg = glob.glob(FixSlash(MacroResolve(v.strip())))
       if len(Sg) > 0:
-        for s in glob.glob(FixSlash(MacroResolve(v.strip()))):
+        for s in Sg:
           SrcCode[FixSlash(s)] = 0
       else:
         DmlMsg = Fore.YELLOW + "Nothing found for: " + v
@@ -707,6 +1208,14 @@ def ListSource(data, rebuild, lstcomp, lstlink):
         DmlMsg = Fore.YELLOW + "Nothing found for: " + v
         print (DmlMsg)
         DumpMsgLst[DML_CMg].append(DmlMsg)
+
+  # Count basenames to detect object-file collisions
+  stem_counts = {}
+  for s in SrcCode:
+    base = os.path.basename(s)
+    stem = base[:base.rfind('.')] if '.' in base else base
+    stem_counts[stem] = stem_counts.get(stem, 0) + 1
+
   HdrFile = FixSlash(os.path.join(TmpDir, HdrFile))
   JHdr = {}
   if os.path.exists(HdrFile):
@@ -716,6 +1225,7 @@ def ListSource(data, rebuild, lstcomp, lstlink):
     if len(BDef) > 0:
       BDef += ','
     BDef += v
+  BFlags = BuildFlagsFingerprint(data)
 
   if not JHdr.get(Platform, {}):
     JHdr.update({Platform: {Configuration: {PREPROC: ''}}})
@@ -729,29 +1239,30 @@ def ListSource(data, rebuild, lstcomp, lstlink):
       rebuild = True
     else:
       JDef = JHdr[Platform][Configuration][PREPROC]
-      rebuild = (JDef != BDef)
+      JFlg = JHdr[Platform][Configuration].get(FLAGS_FP, '')
+      rebuild = (JDef != BDef) or (JFlg != BFlags)
 
   JInc = {}
   if not rebuild:
-    JInc = JHdr[Platform][Configuration][INCLUDE]
+    JInc = JHdr[Platform][Configuration].get(INCLUDE, {})
     for s in SrcCode:
       if os.path.exists(s):
-        if not JInc.get(s, {}):
-          JInc.update({s : []})
-        o = os.path.join(IntDir, os.path.basename(s[:s.rfind('.')] + ObjExt))
+        if s not in JInc:
+          JInc[s] = []
+        o = ObjectFilePath(s, ObjExt, stem_counts)
         lstlink.append(o)
+        lstobj[s] = o
         DoComp = False
         if os.path.exists(o):
           if (os.path.getmtime(s) > os.path.getmtime(o)):
             DoComp = True
           else:
-            if len(JInc) > 0:
-              for h in JInc[s]:
-                if (not os.path.exists(h)) or (os.path.getmtime(h) > os.path.getmtime(o)):
-                  DoComp = True
-                  break
-            else:
-              DoComp = True
+            # Empty header list is valid (e.g. only system includes via -MM).
+            # Only force recompile when a known user header is newer/missing.
+            for h in JInc.get(s, []):
+              if (not os.path.exists(h)) or (os.path.getmtime(h) > os.path.getmtime(o)):
+                DoComp = True
+                break
         else:
           DoComp = True
         if DoComp:
@@ -762,19 +1273,20 @@ def ListSource(data, rebuild, lstcomp, lstlink):
           lstcomp[s] = SrcCode[s]
           JInc[s] = ListHeader(data, s, SrcCode[s], o)
   else:
-    JHdr[Platform][Configuration].update({PREPROC: BDef})
+    JHdr[Platform][Configuration].update({PREPROC: BDef, FLAGS_FP: BFlags})
     for s in SrcCode:
       if os.path.exists(s):
         if SrcCode[s] == 0:
           print ('Rebuild: (C  ) ' + s)
         else:
           print ('Rebuild: (C++) ' + s)
-        o = os.path.join(IntDir, os.path.basename(s[:s.rfind('.')] + ObjExt))
+        o = ObjectFilePath(s, ObjExt, stem_counts)
         lstlink.append(o)
+        lstobj[s] = o
         lstcomp[s] = SrcCode[s]
         JInc.update({s : ListHeader(data, s, SrcCode[s], o)})
 
-  JHdr[Platform][Configuration].update({INCLUDE: JInc})
+  JHdr[Platform][Configuration].update({INCLUDE: JInc, PREPROC: BDef, FLAGS_FP: BFlags})
   with open(HdrFile, 'w') as Hdr:
     json.dump(JHdr, Hdr, indent=2)
 
@@ -831,7 +1343,7 @@ def DefaultProject():
       INCLUDE: ['${ProjectDir}source',
                 '${ProjectDir}include'],
       SOURCE: {
-        'c': ['${ProjectDir}source/c_code.c'],
+        'c': [],
         'cpp': ['${ProjectDir}source/main.cpp']
       },
       RUN: {CWD:'${ProjectDir}build/run', ARGS:['-p', 'parameter']},
@@ -858,7 +1370,8 @@ def CheckConfig(force):
     MODE_CLANG: os.path.join(ConfigDir, CLANG_CFG),
     MODE_EMCC: os.path.join(ConfigDir, EMCC_CFG),
     MODE_GCC: os.path.join(ConfigDir, GCC_CFG),
-    MODE_MSVC: os.path.join(ConfigDir, MSVC_CFG)
+    MODE_MSVC: os.path.join(ConfigDir, MSVC_CFG),
+    MODE_ANDROID: os.path.join(ConfigDir, ANDROID_CFG)
   }
   if not Mode == MODE_ALL:
     CFile = FAll[Mode]
@@ -882,7 +1395,7 @@ def CheckConfig(force):
             LIB: ['kernel32.lib','user32.lib','gdi32.lib','winspool.lib','comdlg32.lib',
                   'advapi32.lib','shell32.lib','ole32.lib','oleaut32.lib','uuid.lib',
                   'odbc32.lib','odbccp32.lib'],
-            CLEAN: ['*.exe', '*.obj', '*.pdb', '*.ilk', '*.pch', '*.idb' '*.iobj', '*.ipdb'],
+            CLEAN: ['*.exe', '*.obj', '*.pdb', '*.ilk', '*.pch', '*.idb', '*.iobj', '*.ipdb'],
             OUT_FILE: '${OutDir}${ProjectName}.exe',
             COMMON: {
               PREPROC: ['_CONSOLE', '_UNICODE', 'UNICODE', '_CRT_SECURE_NO_WARNINGS'],
@@ -987,8 +1500,7 @@ def CheckConfig(force):
               COMPILE: {
                 COMMON: ['-Wall', '-Wextra', '-Wshadow', '-Wformat-security', '-Winit-self', '-fPIC'],
                 GCC: ["-Wmissing-prototypes"],
-                GPP: ["-std=c++17"],
-                GPP: ["-Werror=return-type"]
+                GPP: ["-std=c++17", "-Werror=return-type"]
               },
               LINK: ['-o${outfile}']
             },
@@ -1001,7 +1513,7 @@ def CheckConfig(force):
                 LINK: ['-m64']
               },
               RELEASE: {
-                PREPROC: ['DNDEBUG'],
+                PREPROC: ['NDEBUG'],
                 COMPILE: {
                   COMMON: ['-m64', '-O2']
                 },
@@ -1017,7 +1529,7 @@ def CheckConfig(force):
                 LINK: ['-m32']
               },
               RELEASE: {
-                PREPROC: ['DNDEBUG'],
+                PREPROC: ['NDEBUG'],
                 COMPILE: {
                   COMMON: ['-m32', '-O2']
                 },
@@ -1054,8 +1566,7 @@ def CheckConfig(force):
               COMPILE: {
                 COMMON: ['-Wall', '-Wextra', '-Wshadow', '-Wformat-security', '-Winit-self', '-fPIC'],
                 GCC: ["-Wmissing-prototypes"],
-                GPP: ["-std=c++17"],
-                GPP: ["-Werror=return-type"]
+                GPP: ["-std=c++17", "-Werror=return-type"]
               },
               LINK: ['-o${outfile}']
             },
@@ -1068,7 +1579,7 @@ def CheckConfig(force):
                 LINK: ['-m64']
               },
               RELEASE: {
-                PREPROC: ['DNDEBUG'],
+                PREPROC: ['NDEBUG'],
                 COMPILE: {
                   COMMON: ['-m64', '-O2']
                 },
@@ -1084,7 +1595,7 @@ def CheckConfig(force):
                 LINK: ['-m32']
               },
               RELEASE: {
-                PREPROC: ['DNDEBUG'],
+                PREPROC: ['NDEBUG'],
                 COMPILE: {
                   COMMON: ['-m32', '-O2']
                 },
@@ -1123,7 +1634,7 @@ def CheckConfig(force):
                 LINK: []
               },
               RELEASE: {
-                PREPROC: ['DNDEBUG'],
+                PREPROC: ['NDEBUG'],
                 COMPILE: {
                   COMMON: ['-O2']
                 },
@@ -1160,35 +1671,123 @@ def MakeEnv(cfile, skipmkd = False):
   TDat = LoadConfig(cfile)
   if len(TDat) > 0:
     global ProjectName, OutDir, RunDir, OutFile, IntDir, TmpDir
+
     ProjectName = MacroResolve(TDat.get(PROJECT_NAME,''))
     if ProjectName == '':
       ProjectName = os.path.basename(os.getcwd())
+
     OutDir = FixSlash(MacroResolve(TDat.get(OUT_DIR,'')))
     if OutDir == '':
       OutDir = MacroResolve('${ProjectDir}build/${Platform}/${Configuration}')
+
     if TDat.get(RUN, {}):
       RunDir = MacroResolve(TDat[RUN].get(CWD, OutDir))
     if RunDir == '':
       RunDir = OutDir
-    OutFile = FixSlash(MacroResolve(TDat.get(OUT_FILE,'')))
-    if OutFile == '':
-      Ext = '.out'
-      if platform.system() == 'Windows':
-        Ext = '.exe'
-      OutFile = MacroResolve('${OutDir}${ProjectName}' + Ext)
+
     IntDir = FixSlash(MacroResolve(TDat.get(INT_DIR,'')))
     if IntDir == '':
       IntDir = MacroResolve('${OutDir}intermediate')
+
     TmpDir = FixSlash(MacroResolve(TDat.get(TMP_DIR,'')))
     if TmpDir == '':
       TmpDir = MacroResolve('${ProjectDir}temp/${Mode}')
+
+    OutFile = FixSlash(MacroResolve(TDat.get(OUT_FILE,'')))
+    if OutFile == '':
+      Ext = '.out'
+      if Mode == MODE_ANDROID:
+        Ext = '.apk'
+      else:
+        if platform.system() == 'Windows':
+          Ext = '.exe'
+      OutFile = MacroResolve('${OutDir}${ProjectName}' + Ext)
+
     if not skipmkd:
       Mkd(OutDir)
       Mkd(RunDir)
       Mkd(IntDir)
       Mkd(TmpDir)
+      OutFileDir = os.path.dirname(OutFile)
+      Mkd(OutFileDir)
+
+    if Mode == MODE_ANDROID and ANDROID_ENV in TDat:
+      global AndroidHome, AndroidBuildTools, AndroidPlatform, AndroidNDK
+      global AndroidGlue, AndroidABI, AndroidAPILevel, AndroidSDKVersion
+      global AndroidResources, AndroidKeyStore, AndroidKeyAlias, AndroidKeyPassword
+      global AndroidLogcatOpt, AndroidAdbPath
+      AEnv = TDat.get(ANDROID_ENV)
+      AndroidHome = FixSlash(MacroResolve(AEnv.get(AE_HOME,'')))
+      AndroidBuildTools = FixSlash(MacroResolve(AEnv.get(AE_BUILD_TOOLS,'')))
+      AndroidPlatform = FixSlash(MacroResolve(AEnv.get(AE_PLATFORM,'')))
+      AndroidNDK = FixSlash(MacroResolve(AEnv.get(AE_NDK,'')))
+      AndroidGlue = FixSlash(MacroResolve(AEnv.get(AE_GLUE,'')))
+      AndroidABI = MacroResolve(AEnv.get(AE_ABI,''))
+      AndroidAPILevel = MacroResolve(AEnv.get(AE_API_LEVEL,''))
+      AndroidSDKVersion = MacroResolve(AEnv.get(AE_SDK_VERSION,''))
+      AndroidResources = FixSlash(MacroResolve(AEnv.get(AE_RESOURCES,'')))
+      AndroidKeyStore = FixSlash(MacroResolve(AEnv.get(AE_KEYSTOR,'')))
+      AndroidKeyAlias = MacroResolve(AEnv.get(AE_KEY_ALIAS,''))
+      AndroidKeyPassword = MacroResolve(AEnv.get(AE_KEY_PASSWD,''))
+      AndroidLogcatOpt = MacroResolve(AEnv.get(AE_LOGCAT,''))
+      AndroidAdbPath = f'{AndroidHome}/platform-tools/adb'
+
   return TDat
 
+def GetToolDir(data, tool):
+  if not data:
+    return ''
+  if TOOL_DIR not in data:
+    return ''
+  Value = data[TOOL_DIR].get(tool, '')
+  Value = MacroResolve(Value)
+  return FixSlash(Value)
+
+def AndroidManifest(mpath: str | Path):
+  AttrName = None
+  PackageName = None
+  ActivityName = None
+  for event, elem in ET.iterparse(mpath, events=["start-ns", "start"]):
+    if event == "start-ns":
+      prefix, uri = elem
+      if prefix == 'android':
+        AttrName = f'{{{uri}}}name'
+    elif event == "start":
+      if elem.tag == 'manifest':
+        PackageName = elem.get('package')
+      elif elem.tag == 'activity':
+        ActivityName = elem.get(AttrName)
+  return PackageName, ActivityName
+
+def ADB_Devices():
+  Devices = []
+  Retry = 2
+  while Retry > 0:
+    OsCmd(f'{AndroidAdbPath} devices')
+    for L in OsOut.splitlines():
+      Pos = L.find('\tdevice')
+      if Pos > -1:
+        Devices.append(L[:Pos])
+    if not Devices:
+      time.sleep(3)
+    Retry -= 1
+  if not Devices:
+    print(Fore.RED + 'No Androind devices available.' + Fore.RESET)
+  return Devices
+
+def ADB_Install(apkpath):
+  if ADB_Devices():
+    FApkName = Path(apkpath).name
+    print (Fore.YELLOW + f'Installing Android APK [{FApkName}]...')
+    Ok = OsCmd(f'{AndroidAdbPath} install -r -t "{apkpath}"')
+    print(OsResp.strip())
+    if Ok == 0:
+      print (Fore.GREEN + f'Installation succeded.')
+    else:
+      print (Fore.RED + f'Installation failed.')
+    return Ok
+  else:
+    return 1
 
 def _check_python_version():
   Ret = False
@@ -1200,12 +1799,10 @@ def _check_python_version():
   return Ret
 
 def _check_modules():
-  Ret = False
-  if clrma:
-    Ret = True
-  else:
-    print ("Colorama package needed.")
-  return Ret
+  # Colorama is optional; stubs are used when unavailable.
+  if not clrma:
+    print("Note: colorama not installed; colored output disabled.")
+  return True
 
 def choicesDescriptions():
   R = Fore.RESET
@@ -1225,17 +1822,18 @@ def choicesDescriptions():
   Desc += Y + '  host' + R + ' ....: Host a webserver.\n'
 
   Desc += M + "\nOptions:\n"
-  Desc += R + '  -m MODE ........: ' + G + 'Set compiler to use. (clang, emcc, gcc or msvc)\n'
-  Desc += R + '  -p PLATFORM ....: ' + G + 'Set platfomr to use. (arm, arm64, wasm, x64 or x86)\n'
+  Desc += R + '  -m MODE ........: ' + G + 'Set compiler to use. (clang, emcc, gcc, msvc or android)\n'
+  Desc += R + '  -p PLATFORM ....: ' + G + 'Set platform to use. (arm, arm64, wasm, x64, x86 or android)\n'
   Desc += R + '  -c CONFIG ......: ' + G + 'Set configuration. (debug or release)\n'
   Desc += R + '  -e ENVIRONMENT .: ' + G + 'Set environment to prepare. (simple or vscode)\n'
   Desc += G + '                    simple' + R + '   - Prepare a simple C++ project structure.\n'
   Desc += G + '                    vscode' + R + '   - Prepare Json files for Visual Studio Code.\n'
   Desc += R + '  -r Run .........: ' + G + 'Execute binary product of build on the end.\n'
-  Desc += G + '                      (uses "project.jsom" options)\n'
+  Desc += G + '                      (uses project.json "run" cwd/args)\n'
   Desc += R + '  -d Directory ...: ' + G + 'Project directory to work within.\n'
-  Desc += R + '  -j JsonFile ....: ' + G + 'Project Json condiguration file.\n'
-  Desc += R + '  -p Directory ...: ' + G + 'Directory to copy the output file.\n'
+  Desc += R + '  -j JsonFile ....: ' + G + 'Project Json configuration file.\n'
+  Desc += R + '  -J N / --jobs N : ' + G + 'Parallel compile jobs (default: half of the available CPUs; 1=serial).\n'
+  Desc += R + '  -u Directory ...: ' + G + 'Directory to copy the output file.\n'
   Desc += R + '  -o Directory ...: ' + G + 'Directory to host in http server.\n'
   Desc += R + '  -t Port ........: ' + G + 'Port to host in http server.\n'
   Desc += R + '  -s File ........: ' + G + 'Start page file in host.\n'
@@ -1255,6 +1853,7 @@ def choicesDescriptions():
   return Desc
 
 # =================================================================================================
+# // ===== MAIN =====
 if __name__ == '__main__':
 
   if not _check_python_version():
@@ -1262,7 +1861,7 @@ if __name__ == '__main__':
   if not _check_modules():
     exit(1)
 
-  print (Fore.YELLOW + '\nCppMagic - v' + VERSION + Fore.RESET + ' by Deoclecio Freire 2019-2024')
+  print (Fore.YELLOW + '\nCppMagic - v' + VERSION + Fore.RESET + ' by Deoclecio Freire 2019-2026')
 
   parser = argparse.ArgumentParser(formatter_class=argparse.RawTextHelpFormatter,
                                    epilog=choicesDescriptions())
@@ -1270,10 +1869,10 @@ if __name__ == '__main__':
                       choices=[CMD_BUILD, CMD_REBUILD, CMD_CLEAN, CMD_PREPARE, CMD_DISCOVER, CMD_INSTALL, CMD_HOST],
                       help='See commands below.')
   parser.add_argument('-m', '--mode', type= lambda s: s.lower(),
-                      choices=[MODE_ALL, MODE_MSVC, MODE_GCC, MODE_CLANG, MODE_EMCC],
+                      choices=[MODE_ALL, MODE_MSVC, MODE_GCC, MODE_CLANG, MODE_EMCC, MODE_ANDROID],
                       help='Compiler to use.')
   parser.add_argument('-p', '--platform', type= lambda s: s.lower(),
-                      choices=[ARM, ARM64, X64, X86, WASM],
+                      choices=[ARM, ARM64, X64, X86, WASM, ANDROID],
                       help='Building platform.')
   parser.add_argument('-c', '--config', type= lambda s: s.lower(),
                       choices=[DEBUG, RELEASE],
@@ -1287,6 +1886,8 @@ if __name__ == '__main__':
                       help='Project directory to process.')
   parser.add_argument('-j', '--project', dest='prjjson',
                       help='Project configuration file (.json).')
+  parser.add_argument('-J', '--jobs', dest='jobs', type=int, default=None,
+                      help='Parallel compile jobs (default: CPU count). Use 1 for serial.')
   parser.add_argument('-u', '--publish', dest='pubdir',
                       help='Directory to copy the out file.')
 
@@ -1301,6 +1902,11 @@ if __name__ == '__main__':
 
   DumpMsgLst[DML_Err] = []
   DumpMsgLst[DML_CMg] = []
+
+  if args.jobs is not None:
+    Jobs = max(1, int(args.jobs))
+  else:
+    Jobs = max(1, ((os.cpu_count() // 2) or 1))
 
   ShowCustom = False
   ProjectDir = args.prjdir
@@ -1356,6 +1962,11 @@ if __name__ == '__main__':
   if Platform == WASM:
     Mode = MODE_EMCC
 
+  if Mode == MODE_ANDROID:
+    Platform = ANDROID
+  if Platform == ANDROID:
+    Mode = MODE_ANDROID
+
   cfg = GCC_CFG.split('.')
   GCC_CFG = cfg[0] + "-" + platform.system().lower() + "." + cfg[1]
   cfg = CLANG_CFG.split('.')
@@ -1398,6 +2009,8 @@ if __name__ == '__main__':
       MAll.update({MODE_CLANG: FixSlash(os.path.join(ConfigDir, CLANG_CFG))})
     if (Mode == MODE_ALL) or (Mode == MODE_EMCC):
       MAll.update({MODE_EMCC: FixSlash(os.path.join(ConfigDir, EMCC_CFG))})
+    if (Mode == MODE_ALL) or (Mode == MODE_ANDROID):
+      MAll.update({MODE_ANDROID: FixSlash(os.path.join(ConfigDir, ANDROID_CFG))})
 
     CppMagic = os.path.basename(sys.argv[0])
     Env = args.environment
@@ -1448,7 +2061,7 @@ if __name__ == '__main__':
       if not Mode == MODE_ALL:
         MLst = {Mode: MAll[Mode]}
       for k, v in MLst.items():
-        if os.path.exists(v):
+        if k != MODE_ANDROID and os.path.exists(v):
           PrjJsonLoaded = False
           MDat = LoadConfig(v)
 
@@ -1478,6 +2091,7 @@ if __name__ == '__main__':
                 PProc.append(v)
             IMode = k
             IName = 'C++ {0} {1}'.format(k.upper(), platform.system().upper())
+            CPath = MDat.get(TOOL_DIR)[IMode]
             if MDat.get(X64, {}):
               IMode += '-' + X64
               IName += ' ' + X64
@@ -1512,10 +2126,15 @@ if __name__ == '__main__':
               Inte['name'] = IName.upper()
             if not Inte.get('intelliSenseMode', {}):
               Inte['intelliSenseMode'] = IMode.lower()
+            if not Inte.get('compilerPath', {}):
+              Inte['compilerPath'] = CPath
             if not Inte.get('defines', {}):
               Inte['defines'] = PProc
             else:
               Inte['defines'].extend(PProc)
+
+            if not Inte.get('compileCommands', {}):
+              Inte['compileCommands'] = '${workspaceFolder}/compile_commands.json'
 
             if not Inte.get('cStandard', {}):
               Inte['cStandard'] = 'c11'
@@ -1541,12 +2160,16 @@ if __name__ == '__main__':
         VsTask = LoadJson(FTask)
       else:
         VsTask = {'version': '2.0.0', 'tasks': []}
-      def AddTsk(label, args, prob = [], group = False):
+      def AddTsk(label, args, prob = [], group = False, deps = []):
         RemoveDict(VsTask['tasks'], 'label', label)
-        T = {'type': 'shell', 'command': 'cppmagic.py', 'label': label,
-             'presentation': {'echo': True, 'reveal': 'always', 'focus': True, 'panel': 'shared'},
-             'problemMatcher': prob,
-             'args': args}
+        if deps:
+          T = {'label': label,
+              'presentation': {'echo': True, 'reveal': 'always', 'focus': True, 'panel': 'shared'},
+              'problemMatcher': prob, 'dependsOn': deps, 'dependsOrder': 'sequence'}
+        else:
+          T = {'type': 'shell', 'command': 'cppmagic.py', 'label': label,
+              'presentation': {'echo': True, 'reveal': 'always', 'focus': True, 'panel': 'shared'},
+              'problemMatcher': prob, 'args': args}
         if group:
           T['group'] = {'kind': 'build', 'isDefault': True}
         VsTask['tasks'].append(T)
@@ -1568,8 +2191,28 @@ if __name__ == '__main__':
 
       for m, d in MAll.items():
         PrjJsonLoaded = False
-        MDat = LoadConfig(d)
-        if MDat.get(TOOL_DIR, {}):
+        # MDat = LoadConfig(d)
+        Mode = m
+        MDat = MakeEnv(d, True)
+
+        if m == MODE_ANDROID:
+          for c in [DEBUG, RELEASE]:
+            BuildAndr = f'Build Android {c}'
+            InstaAndr = f'Install Android {c}'
+            AddTsk(BuildAndr, [CMD_BUILD, '-m', m, '-c', c])
+            AddTsk(f'Rebuild Android {c}', [CMD_REBUILD, '-m', m, '-c', c])
+            AddTsk(f'Clean Android {c}', [CMD_CLEAN, '-m', m, '-c', c])
+            AddTsk(InstaAndr, [CMD_INSTALL, '-m', m, '-c', c])
+            RunAndr = f'Run Android {c}'
+            RemoveDict(VsTask['tasks'], 'label', RunAndr)
+            T = {'type': 'shell', 'command': 'bash', 'label': RunAndr,
+                'group': {'kind': 'build', 'isDefault': True},
+                'presentation': {'echo': True, 'reveal': 'always', 'focus': True, 'panel': 'shared'},
+                'problemMatcher': [], 'args': [f"{TmpDir}/android_watcher.sh"],
+                'dependsOn': [BuildAndr, InstaAndr], 'dependsOrder': 'sequence'}
+            VsTask['tasks'].append(T)
+
+        elif MDat.get(TOOL_DIR, {}):
           Prob = ''
           if m == MODE_MSVC:
             Prob = '$msCompile'
@@ -1698,20 +2341,14 @@ if __name__ == '__main__':
       exit(1)
 
     CData = MakeEnv(CheckConfig(False))
-    if len(CData) > 0:
-      if PrjJsonLoaded:
-        if CData.get(SOURCE, {}):
-          with open(FixSlash(os.path.join(TmpDir, 'config.json')), 'w') as JAll:
-            json.dump(CData, JAll)
-        else:
-          print(Fore.RED + 'No source file(s) available to compile.' + Fore.RESET)
-          exit(1)
-      else:
-        print(Fore.RED + 'Cannot proceed without a project configuration file.' + Fore.RESET)
-        exit(1)
-    else:
-      print(Fore.RED + 'Cannot proceed with bad or empty configuration file.' + Fore.RESET)
+    if not ValidateConfig(CData):
       exit(1)
+
+    with open(FixSlash(os.path.join(TmpDir, 'config.json')), 'w') as JAll:
+      json.dump(CData, JAll)
+
+    if Command != CMD_CLEAN:
+      print(Fore.CYAN + 'Jobs: {0}'.format(Jobs))
 
     Rebuild = (Command == CMD_REBUILD)
     Fcompile = ""
@@ -1732,55 +2369,61 @@ if __name__ == '__main__':
         Fcompile = EMCC_LCC
         Fcompile2 = EMCC_LPP
         FLink = EMCC_LNK
+    elif Mode == MODE_ANDROID:
+        Fcompile = ANDROID_LCC
+        Fcompile2 = ANDROID_LPP
+        FLink = ANDROID_LNK
     Fcompile = FixSlash(os.path.join(TmpDir, Fcompile))
     Fcompile2 = FixSlash(os.path.join(TmpDir, Fcompile2))
     FLink = FixSlash(os.path.join(TmpDir, FLink))
-    if len(CData[TOOL_DIR]) > 0:
-      if os.path.isfile(Fcompile):
-        os.remove(Fcompile)
-      if os.path.isfile(Fcompile2):
-        os.remove(Fcompile2)
-      if os.path.isfile(FLink):
-        os.remove(FLink)
-      if CData.get(COMMON, {}):
-        for v in CData[COMMON].get(PREPROC, {}):
-          BuildDef.append(MacroResolve(v.strip()))
-      if CData.get(Platform, {}) and CData[Platform].get(Configuration, {}):
-        for v in CData[Platform][Configuration].get(PREPROC, {}):
-          BuildDef.append(MacroResolve(v.strip()))
-      if CData.get(INCLUDE, {}):
-        for v in CData[INCLUDE]:
-          BuildInc.append(FixSlash(MacroResolve(v.strip())))
-    else:
-      print (Fore.CYAN + '[' + Mode + ' ' + Command + ' ' + Platform + ' ' + Configuration + ']')
-      print(Fore.YELLOW + 'No tool configured in json! Try to install a compiler and use discovery command.')
-      exit(1)
+    if os.path.isfile(Fcompile):
+      os.remove(Fcompile)
+    if os.path.isfile(Fcompile2):
+      os.remove(Fcompile2)
+    if os.path.isfile(FLink):
+      os.remove(FLink)
+    if CData.get(COMMON, {}):
+      for v in CData[COMMON].get(PREPROC, {}):
+        BuildDef.append(MacroResolve(v.strip()))
+    if CData.get(Platform, {}) and CData[Platform].get(Configuration, {}):
+      for v in CData[Platform][Configuration].get(PREPROC, {}):
+        BuildDef.append(MacroResolve(v.strip()))
+    if CData.get(INCLUDE, {}):
+      for v in CData[INCLUDE]:
+        BuildInc.append(FixSlash(MacroResolve(v.strip())))
 
     #                       === CLEAN ===
     if Command == CMD_CLEAN:
-      if os.path.exists(OutDir):
-        print (Fore.CYAN + '[' + Mode + ' ' + Command + ' ' + Platform + ' ' + Configuration + ']')
-        print (Fore.MAGENTA + 'Cleaning...')
-        tmrCounter = timer()
-        Count = 0
-        CleanMain = []
-        if CData.get(CLEAN, {}):
-          CleanMain = CData[CLEAN]
-        CleanMain.append(os.path.basename(OutFile))
-        for r, d, f in os.walk(IntDir):
-          for n in fnmatch.filter(f, '*.*'):
-            Count += 1
-            os.remove(os.path.join(r, n))
-        f = os.listdir(OutDir)
-        for e in CleanMain:
-          for n in fnmatch.filter(f, e):
-            Count += 1
-            os.remove(os.path.join(OutDir, n))
-        print (Fore.YELLOW + '{0} files deleted.'.format(Count))
-        print ('(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
-        Ret = 0
-      else:
-        print (Fore.BLACK + Back.RED + 'No directory to clean!')
+      print (Fore.CYAN + '[' + Mode + ' ' + Command + ' ' + Platform + ' ' + Configuration + ']')
+      print (Fore.MAGENTA + 'Cleaning...')
+      tmrCounter = timer()
+      CleanList = CData.get(CLEAN, [])
+      for i, cl in enumerate(CleanList):
+        CleanList[i] = FixSlash(MacroResolve(cl))
+      CleanList.insert(0, f'{OutFile}')
+      CleanList.insert(0, f'{IntDir}')
+      Count = 0
+
+      def RemoveItem(itempath: str | Path, cnt: int) -> None:
+        IPath = Path(itempath)
+        if IPath.is_file():
+          os.remove(IPath)
+          cnt += 1
+        elif IPath.is_symlink():
+          IPath.unlink()
+          cnt += 1
+        elif IPath.is_dir():
+          for It in IPath.iterdir():
+            cnt = RemoveItem(It, cnt)
+          os.rmdir(IPath)
+        return cnt
+
+      for cl in CleanList:
+        Count = RemoveItem(cl, Count)
+
+      print (Fore.YELLOW + '{0} files deleted.'.format(Count))
+      print ('(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
+      Ret = 0
     else:
       #                    === MSVC ===
       if Mode == MODE_MSVC:
@@ -1933,10 +2576,8 @@ if __name__ == '__main__':
               else:
                 print (Back.YELLOW + ' ' + Fore.YELLOW + Back.RESET + ' Nothing to build. ' + Fore.RESET + '(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
                 Ret = 0
-              if args.run and os.path.exists(OutFile):
-                print (Fore.MAGENTA + 'Running...')
-                print (OutFile)
-                OsCmd(FixSlash(OutFile, False) + '\n', False)
+              if args.run and (Ret == 0) and os.path.exists(OutFile):
+                RunOutput(CData, OutFile)
             else:
               print (Fore.WHITE + Back.RED + 'Missing building tools!')
           else:
@@ -1964,73 +2605,38 @@ if __name__ == '__main__':
             GCCFiles = []
             GPPFiles = []
             ObjLink = []
+            ObjMap = {}
             os.chdir(IntDir)
-            ListSource(CData, Rebuild, SrcCompile, ObjLink)
+            ListSource(CData, Rebuild, SrcCompile, ObjLink, ObjMap)
             os.chdir(TmpDir)
             PkgCfg = PkgConfig(CData)
 
-            if SrcCompile:
-              def MkCmd(file, source, compiler):
-                with open(file, 'w') as GccPar:
-                  GccPar.write('-c ') # Just compile
-                  # Compile parameters
-                  if CData.get(COMMON, {}):
-                    if CData[COMMON].get(COMPILE, {}):
-                      for v in CData[COMMON][COMPILE].get(COMMON, {}):
-                        GccPar.write('{0} '.format(MacroResolve(v.strip())))
-                      for v in CData[COMMON][COMPILE].get(compiler, {}):
-                        GccPar.write('{0} '.format(MacroResolve(v.strip())))
-                  if CData.get(Platform, {}) and CData[Platform].get(Configuration, {}):
-                    if CData[Platform][Configuration].get(COMPILE, {}):
-                      for v in CData[Platform][Configuration][COMPILE].get(COMMON, {}):
-                        GccPar.write('{0} '.format(MacroResolve(v.strip())))
-                      for v in CData[Platform][Configuration][COMPILE].get(compiler, {}):
-                        GccPar.write('{0} '.format(MacroResolve(v.strip())))
-                  if PkgCfg['Bld']:
-                    for v in PkgCfg['Bld']:
-                      GccPar.write('{0} '.format(v))
-                  # Preprocessor Definitions
-                  for v in BuildDef:
-                    GccPar.write('-D"{0}" '.format(v.strip()))
-                  if PkgCfg['Pre']:
-                    for v in PkgCfg['Pre']:
-                      GccPar.write('-D{0} '.format(v))
-                  # Includes
-                  for v in BuildInc:
-                    GccPar.write('-I"{0}" '.format(v.strip()))
-                  if PkgCfg['Inc']:
-                    for v in PkgCfg['Inc']:
-                      GccPar.write('-I{0} '.format(v))
-                  # Source Files
-                  for s in source:
-                    GccPar.write('{0} '.format(s))
-              for s in SrcCompile:
-                if SrcCompile[s] == 0:
-                  GCCFiles.append(s)
-                else:
-                  GPPFiles.append(s)
-              if GCCFiles:
-                MkCmd(Fcompile, GCCFiles, GCC)
-              if GPPFiles:
-                MkCmd(Fcompile2, GPPFiles, GPP)
+            for s in SrcCompile:
+              if SrcCompile[s] == 0:
+                GCCFiles.append(s)
+              else:
+                GPPFiles.append(s)
+            AllC = [s for s in ObjMap if s.lower().endswith('.c')]
+            AllCpp = [s for s in ObjMap if s not in AllC]
+            if AllC:
+              with open(Fcompile, 'w') as GccPar:
+                WriteUnixCompileFlags(GccPar, CData, GCC, PkgCfg)
+            if AllCpp:
+              with open(Fcompile2, 'w') as GccPar:
+                WriteUnixCompileFlags(GccPar, CData, GPP, PkgCfg)
+            cc_entries = []
+            if AllC and os.path.exists(Fcompile):
+              cc_entries.extend(BuildCompileCommandEntries(BuildCmd[0], Fcompile, {s: ObjMap[s] for s in AllC}, True))
+            if AllCpp and os.path.exists(Fcompile2):
+              cc_entries.extend(BuildCompileCommandEntries(BuildCmd[1], Fcompile2, {s: ObjMap[s] for s in AllCpp}, True))
+            WriteCompileCommands(cc_entries)
 
-            StaticLib = False
-            if CData.get(COMMON, {}) and (GENLIB in CData[COMMON]):
-              StaticLib = True
-            if CData.get(Platform, {}) and CData[Platform].get(Configuration, {}) and (GENLIB in CData[Platform][Configuration]):
-              StaticLib = True
+            StaticLib = IsStaticLib(CData)
             if StaticLib:
-              if os.path.isfile(OutFile):
-                os.remove(OutFile)
-              if (not OutFile.lower().endswith('.a')):
-                  OutFile += '.a'
-              Of = os.path.basename(OutFile)
-              Op = os.path.dirname(OutFile)
-              if (Of.lower()[:3] != 'lib'):
-                  Of = 'lib' + Of
-              OutFile = os.path.join(Op, Of)
+              OutFile = NormalizeUnixStaticLib(OutFile)
 
-            if SrcCompile or (not os.path.exists(OutFile)):
+            NeedBuild = bool(SrcCompile) or (not os.path.exists(OutFile))
+            if NeedBuild:
               with open(FLink, 'w') as GccPar:
                 # Build static library
                 if StaticLib:
@@ -2056,47 +2662,7 @@ if __name__ == '__main__':
                     for o in ObjLink:
                       GccPar.write('{0} '.format(o))
                   else:
-                    ModSeek = []
-                    ModSeek.append(IntDir)
-                    if CData.get(LIB_DIR, {}):
-                      for v in CData[LIB_DIR]:
-                        ModSeek.append(FixSlash(MacroResolve(v.strip())))
-                    for Ml in ModList:
-                      MOk = False
-                      for Ms in ModSeek:
-                        Mfile = os.path.join(Ms, Ml)
-                        if os.path.isfile(Mfile):
-                          if (Mfile.endswith('.a')):
-                            ADir = os.path.join(IntDir, Ml)
-                            if os.path.exists(ADir):
-                              shutil.rmtree(ADir)
-                            Mkd(ADir)
-                            CDir = os.path.abspath(os.getcwd())
-                            os.chdir(ADir)
-                            if OsCmd('"{0}" x {1}'.format(AR, Mfile)) == 0:
-                              if OsCmd('"{0}" t {1}'.format(AR, Mfile)) == 0:
-                                for o in OsResp.split('\n'):
-                                  if len(o) > 0:
-                                    MExt = os.path.join(ADir, o)
-                                    if os.path.isfile(MExt):
-                                      GccPar.write('{0} '.format(MExt))
-                                    else:
-                                      print (Fore.YELLOW + 'Bad module [' + o + "] extracted from " + Ml + " !")
-                            os.chdir(CDir)
-                          else:
-                            GccPar.write('{0} '.format(Mfile))
-                          MOk = True
-                          break
-                        else:
-                          for Ol in ObjLink:
-                            if Ol == Mfile:
-                              GccPar.write('{0} '.format(Mfile))
-                              MOk = True
-                              break
-                          if MOk:
-                            break
-                      if not MOk:
-                        print (Fore.YELLOW + 'Module [' + Ml + "] not found!")
+                    WriteGenlibModules(GccPar, CData, ModList, ObjLink)
                 else:
                   # Link parameters
                   if CData.get(COMMON, {}):
@@ -2121,28 +2687,27 @@ if __name__ == '__main__':
                   # Library Files
                   if CData.get(LIB, {}):
                     for v in CData[LIB]:
-                      GccPar.write('-l{0} '.format(MacroResolve(v.strip())))
+                      WriteLibFlag(GccPar, v)
                   if PkgCfg['Lib']:
                     for v in PkgCfg['Lib']:
-                      GccPar.write('-l{0} '.format(v))
+                      WriteLibFlag(GccPar, v)
                   # Runtime library path
                   if CData.get(RTLIB_DIR, {}):
                     for v in CData[RTLIB_DIR]:
                       GccPar.write('-Wl,-rpath,{0}: '.format(MacroResolve(v.strip())))
 
-            if os.path.exists(Fcompile) or os.path.exists(Fcompile2) or os.path.exists(FLink):
+            if NeedBuild:
               print ('(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
               print (Fore.MAGENTA + 'Building...')
               tmrCounter = timer()
               os.chdir(IntDir)
               Ok = 0
-              print (Fore.YELLOW + 'GCC is compiling sources...')
-              if os.path.exists(Fcompile):
-                Ok = OsCmd('"{0}" --pipe @{1}'.format(BuildCmd[0], Fcompile))
-                OsList(True)
-              if os.path.exists(Fcompile2) and (Ok == 0):
-                Ok = OsCmd('"{0}" --pipe @{1}'.format(BuildCmd[1], Fcompile2))
-                OsList(True)
+              if GCCFiles or GPPFiles:
+                print (Fore.YELLOW + 'GCC is compiling sources...')
+              if os.path.exists(Fcompile) and GCCFiles:
+                Ok = CompileUnixSources(BuildCmd[0], Fcompile, GCCFiles, ObjMap, use_pipe=True)
+              if os.path.exists(Fcompile2) and GPPFiles and (Ok == 0):
+                Ok = CompileUnixSources(BuildCmd[1], Fcompile2, GPPFiles, ObjMap, use_pipe=True)
               if os.path.exists(FLink) and (Ok == 0):
                 if StaticLib:
                   print (Fore.YELLOW + 'GCC is linking the library...')
@@ -2174,10 +2739,8 @@ if __name__ == '__main__':
             else:
               print (Back.YELLOW + ' ' + Fore.YELLOW + Back.RESET + ' Nothing to build. ' + Fore.RESET + '(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
               Ret = 0
-            if args.run and os.path.exists(OutFile):
-              print (Fore.MAGENTA + 'Running...')
-              print (OutFile)
-              OsCmd(FixSlash(OutFile) + '\n', False)
+            if args.run and (Ret == 0) and os.path.exists(OutFile):
+              RunOutput(CData, OutFile)
           else:
             print (Fore.WHITE + Back.RED + 'Missing building tools!')
         else:
@@ -2203,73 +2766,38 @@ if __name__ == '__main__':
             LCCFiles = []
             LPPFiles = []
             ObjLink = []
+            ObjMap = {}
             os.chdir(IntDir)
-            ListSource(CData, Rebuild, SrcCompile, ObjLink)
+            ListSource(CData, Rebuild, SrcCompile, ObjLink, ObjMap)
             os.chdir(TmpDir)
             PkgCfg = PkgConfig(CData)
 
-            if SrcCompile:
-              def MkCmd(file, source, compiler):
-                with open(file, 'w') as LccPar:
-                  LccPar.write('-c ') # Just compile
-                  # Compile parameters
-                  if CData.get(COMMON, {}):
-                    if CData[COMMON].get(COMPILE, {}):
-                      for v in CData[COMMON][COMPILE].get(COMMON, {}):
-                        LccPar.write('{0} '.format(MacroResolve(v.strip())))
-                      for v in CData[COMMON][COMPILE].get(compiler, {}):
-                        LccPar.write('{0} '.format(MacroResolve(v.strip())))
-                  if CData.get(Platform, {}) and CData[Platform].get(Configuration, {}):
-                    if CData[Platform][Configuration].get(COMPILE, {}):
-                      for v in CData[Platform][Configuration][COMPILE].get(COMMON, {}):
-                        LccPar.write('{0} '.format(MacroResolve(v.strip())))
-                      for v in CData[Platform][Configuration][COMPILE].get(compiler, {}):
-                        LccPar.write('{0} '.format(MacroResolve(v.strip())))
-                  if PkgCfg['Bld']:
-                    for v in PkgCfg['Bld']:
-                      LccPar.write('{0} '.format(v))
-                  # Preprocessor Definitions
-                  for v in BuildDef:
-                    LccPar.write('-D"{0}" '.format(v.strip()))
-                  if PkgCfg['Pre']:
-                    for v in PkgCfg['Pre']:
-                      LccPar.write('-D{0} '.format(v))
-                  # Includes
-                  for v in BuildInc:
-                    LccPar.write('-I"{0}" '.format(v.strip()))
-                  if PkgCfg['Inc']:
-                    for v in PkgCfg['Inc']:
-                      LccPar.write('-I{0} '.format(v))
-                  # Source Files
-                  for s in source:
-                    LccPar.write('{0} '.format(s))
-              for s in SrcCompile:
-                if SrcCompile[s] == 0:
-                  LCCFiles.append(s)
-                else:
-                  LPPFiles.append(s)
-              if LCCFiles:
-                MkCmd(Fcompile, LCCFiles, GCC)
-              if LPPFiles:
-                MkCmd(Fcompile2, LPPFiles, GPP)
+            for s in SrcCompile:
+              if SrcCompile[s] == 0:
+                LCCFiles.append(s)
+              else:
+                LPPFiles.append(s)
+            AllC = [s for s in ObjMap if s.lower().endswith('.c')]
+            AllCpp = [s for s in ObjMap if s not in AllC]
+            if AllC:
+              with open(Fcompile, 'w') as LccPar:
+                WriteUnixCompileFlags(LccPar, CData, LCC, PkgCfg)
+            if AllCpp:
+              with open(Fcompile2, 'w') as LccPar:
+                WriteUnixCompileFlags(LccPar, CData, LPP, PkgCfg)
+            cc_entries = []
+            if AllC and os.path.exists(Fcompile):
+              cc_entries.extend(BuildCompileCommandEntries(BuildCmd[0], Fcompile, {s: ObjMap[s] for s in AllC}, True))
+            if AllCpp and os.path.exists(Fcompile2):
+              cc_entries.extend(BuildCompileCommandEntries(BuildCmd[1], Fcompile2, {s: ObjMap[s] for s in AllCpp}, True))
+            WriteCompileCommands(cc_entries)
 
-            StaticLib = False
-            if CData.get(COMMON, {}) and (GENLIB in CData[COMMON]):
-              StaticLib = True
-            if CData.get(Platform, {}) and CData[Platform].get(Configuration, {}) and (GENLIB in CData[Platform][Configuration]):
-              StaticLib = True
+            StaticLib = IsStaticLib(CData)
             if StaticLib:
-              if os.path.isfile(OutFile):
-                os.remove(OutFile)
-              if (not OutFile.lower().endswith('.a')):
-                  OutFile += '.a'
-              Of = os.path.basename(OutFile)
-              Op = os.path.dirname(OutFile)
-              if (Of.lower()[:3] != 'lib'):
-                  Of = 'lib' + Of
-              OutFile = os.path.join(Op, Of)
+              OutFile = NormalizeUnixStaticLib(OutFile)
 
-            if SrcCompile or (not os.path.exists(OutFile)):
+            NeedBuild = bool(SrcCompile) or (not os.path.exists(OutFile))
+            if NeedBuild:
               with open(FLink, 'w') as LccPar:
                 # Build static library
                 if StaticLib:
@@ -2295,47 +2823,7 @@ if __name__ == '__main__':
                     for o in ObjLink:
                       LccPar.write('{0} '.format(o))
                   else:
-                    ModSeek = []
-                    ModSeek.append(IntDir)
-                    if CData.get(LIB_DIR, {}):
-                      for v in CData[LIB_DIR]:
-                        ModSeek.append(FixSlash(MacroResolve(v.strip())))
-                    for Ml in ModList:
-                      MOk = False
-                      for Ms in ModSeek:
-                        Mfile = os.path.join(Ms, Ml)
-                        if os.path.isfile(Mfile):
-                          if (Mfile.endswith('.a')):
-                            ADir = os.path.join(IntDir, Ml)
-                            if os.path.exists(ADir):
-                              shutil.rmtree(ADir)
-                            Mkd(ADir)
-                            CDir = os.path.abspath(os.getcwd())
-                            os.chdir(ADir)
-                            if OsCmd('"{0}" x {1}'.format(AR, Mfile)) == 0:
-                              if OsCmd('"{0}" t {1}'.format(AR, Mfile)) == 0:
-                                for o in OsResp.split('\n'):
-                                  if len(o) > 0:
-                                    MExt = os.path.join(ADir, o)
-                                    if os.path.isfile(MExt):
-                                      LccPar.write('{0} '.format(MExt))
-                                    else:
-                                      print (Fore.YELLOW + 'Bad module [' + o + "] extracted from " + Ml + " !")
-                            os.chdir(CDir)
-                          else:
-                            LccPar.write('{0} '.format(Mfile))
-                          MOk = True
-                          break
-                        else:
-                          for Ol in ObjLink:
-                            if Ol == Mfile:
-                              LccPar.write('{0} '.format(Mfile))
-                              MOk = True
-                              break
-                          if MOk:
-                            break
-                      if not MOk:
-                        print (Fore.YELLOW + 'Module [' + Ml + "] not found!")
+                    WriteGenlibModules(LccPar, CData, ModList, ObjLink)
                 else:
                   # Link parameters
                   if CData.get(COMMON, {}):
@@ -2360,28 +2848,27 @@ if __name__ == '__main__':
                   # Library Files
                   if CData.get(LIB, {}):
                     for v in CData[LIB]:
-                      LccPar.write('-l{0} '.format(MacroResolve(v.strip())))
+                      WriteLibFlag(LccPar, v)
                   if PkgCfg['Lib']:
                     for v in PkgCfg['Lib']:
-                      LccPar.write('-l{0} '.format(v))
+                      WriteLibFlag(LccPar, v)
                   # Runtime library path
                   if CData.get(RTLIB_DIR, {}):
                     for v in CData[RTLIB_DIR]:
                       LccPar.write('-Wl,-rpath,{0} '.format(MacroResolve(v.strip())))
 
-            if os.path.exists(Fcompile) or os.path.exists(Fcompile2) or os.path.exists(FLink):
+            if NeedBuild:
               print ('(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
               print (Fore.MAGENTA + 'Building...')
               tmrCounter = timer()
               os.chdir(IntDir)
               Ok = 0
-              print (Fore.YELLOW + 'Clang is compiling sources...')
-              if os.path.exists(Fcompile):
-                Ok = OsCmd('"{0}" --pipe @{1}'.format(BuildCmd[0], Fcompile))
-                OsList(True)
-              if os.path.exists(Fcompile2) and (Ok == 0):
-                Ok = OsCmd('"{0}" --pipe @{1}'.format(BuildCmd[1], Fcompile2))
-                OsList(True)
+              if LCCFiles or LPPFiles:
+                print (Fore.YELLOW + 'Clang is compiling sources...')
+              if os.path.exists(Fcompile) and LCCFiles:
+                Ok = CompileUnixSources(BuildCmd[0], Fcompile, LCCFiles, ObjMap, use_pipe=True)
+              if os.path.exists(Fcompile2) and LPPFiles and (Ok == 0):
+                Ok = CompileUnixSources(BuildCmd[1], Fcompile2, LPPFiles, ObjMap, use_pipe=True)
               if os.path.exists(FLink) and (Ok == 0):
                 if StaticLib:
                   print (Fore.YELLOW + 'Clang is linking the library...')
@@ -2413,10 +2900,8 @@ if __name__ == '__main__':
             else:
               print (Back.YELLOW + ' ' + Fore.YELLOW + Back.RESET + ' Nothing to build. ' + Fore.RESET + '(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
               Ret = 0
-            if args.run and os.path.exists(OutFile):
-              print (Fore.MAGENTA + 'Running...')
-              print (OutFile)
-              OsCmd(FixSlash(OutFile) + '\n', False)
+            if args.run and (Ret == 0) and os.path.exists(OutFile):
+              RunOutput(CData, OutFile)
           else:
             print (Fore.WHITE + Back.RED + 'Missing building tools!')
         else:
@@ -2442,85 +2927,39 @@ if __name__ == '__main__':
             ECCFiles = []
             EPPFiles = []
             ObjLink = []
+            ObjMap = {}
             os.chdir(IntDir)
-            ListSource(CData, Rebuild, SrcCompile, ObjLink)
+            ListSource(CData, Rebuild, SrcCompile, ObjLink, ObjMap)
             os.chdir(TmpDir)
             PkgCfg = PkgConfig(CData)
 
-            if SrcCompile:
-              def MkCmd(file, source, compiler):
-                with open(file, 'w') as LccPar:
-                  LccPar.write('-c ') # Just compile
-                  # Compile parameters
-                  if CData.get(COMMON, {}):
-                    if CData[COMMON].get(COMPILE, {}):
-                      for v in CData[COMMON][COMPILE].get(COMMON, {}):
-                        LccPar.write('{0} '.format(MacroResolve(v.strip())))
-                      for v in CData[COMMON][COMPILE].get(compiler, {}):
-                        LccPar.write('{0} '.format(MacroResolve(v.strip())))
-                    if CData[COMMON].get(SETTINGS, {}): # Settings
-                      for v in CData[COMMON][SETTINGS].get(COMMON, {}):
-                        LccPar.write('-s {0} '.format(MacroResolve(v.strip())))
-                      for v in CData[COMMON][SETTINGS].get(compiler, {}):
-                        LccPar.write('-s {0} '.format(MacroResolve(v.strip())))
-                  if CData.get(Platform, {}) and CData[Platform].get(Configuration, {}):
-                    if CData[Platform][Configuration].get(COMPILE, {}):
-                      for v in CData[Platform][Configuration][COMPILE].get(COMMON, {}):
-                        LccPar.write('{0} '.format(MacroResolve(v.strip())))
-                      for v in CData[Platform][Configuration][COMPILE].get(compiler, {}):
-                        LccPar.write('{0} '.format(MacroResolve(v.strip())))
-                    if CData[Platform][Configuration].get(SETTINGS, {}): # Settings
-                      for v in CData[Platform][Configuration][SETTINGS].get(COMMON, {}):
-                        LccPar.write('-s {0} '.format(MacroResolve(v.strip())))
-                      for v in CData[Platform][Configuration][SETTINGS].get(compiler, {}):
-                        LccPar.write('-s {0} '.format(MacroResolve(v.strip())))
+            for s in SrcCompile:
+              if SrcCompile[s] == 0:
+                ECCFiles.append(s)
+              else:
+                EPPFiles.append(s)
+            AllC = [s for s in ObjMap if s.lower().endswith('.c')]
+            AllCpp = [s for s in ObjMap if s not in AllC]
+            if AllC:
+              with open(Fcompile, 'w') as LccPar:
+                WriteUnixCompileFlags(LccPar, CData, ECC, PkgCfg, emcc_settings=True)
+            if AllCpp:
+              with open(Fcompile2, 'w') as LccPar:
+                WriteUnixCompileFlags(LccPar, CData, EPP, PkgCfg, emcc_settings=True)
+            cc_entries = []
+            if AllC and os.path.exists(Fcompile):
+              cc_entries.extend(BuildCompileCommandEntries(BuildCmd[0], Fcompile, {s: ObjMap[s] for s in AllC}, False))
+            if AllCpp and os.path.exists(Fcompile2):
+              cc_entries.extend(BuildCompileCommandEntries(BuildCmd[1], Fcompile2, {s: ObjMap[s] for s in AllCpp}, False))
+            WriteCompileCommands(cc_entries)
 
-                  if PkgCfg['Bld']:
-                    for v in PkgCfg['Bld']:
-                      LccPar.write('{0} '.format(v))
-                  # Preprocessor Definitions
-                  for v in BuildDef:
-                    LccPar.write('-D"{0}" '.format(v.strip()))
-                  if PkgCfg['Pre']:
-                    for v in PkgCfg['Pre']:
-                      LccPar.write('-D{0} '.format(v))
-                  # Includes
-                  for v in BuildInc:
-                    LccPar.write('-I"{0}" '.format(v.strip()))
-                  if PkgCfg['Inc']:
-                    for v in PkgCfg['Inc']:
-                      LccPar.write('-I{0} '.format(v))
-                  # Source Files
-                  for s in source:
-                    LccPar.write('{0} '.format(s))
-              for s in SrcCompile:
-                if SrcCompile[s] == 0:
-                  ECCFiles.append(s)
-                else:
-                  EPPFiles.append(s)
-              if ECCFiles:
-                MkCmd(Fcompile, ECCFiles, ECC)
-              if EPPFiles:
-                MkCmd(Fcompile2, EPPFiles, EPP)
-
-            StaticLib = False
-            if CData.get(COMMON, {}) and (GENLIB in CData[COMMON]):
-              StaticLib = True
-            if CData.get(Platform, {}) and CData[Platform].get(Configuration, {}) and (GENLIB in CData[Platform][Configuration]):
-              StaticLib = True
+            StaticLib = IsStaticLib(CData)
             if StaticLib:
-              if os.path.isfile(OutFile):
-                os.remove(OutFile)
-              if (not OutFile.lower().endswith('.a')):
-                  OutFile += '.a'
-              Of = os.path.basename(OutFile)
-              Op = os.path.dirname(OutFile)
-              if (Of.lower()[:3] != 'lib'):
-                  Of = 'lib' + Of
-              OutFile = os.path.join(Op, Of)
+              OutFile = NormalizeUnixStaticLib(OutFile)
 
             EmccPacker = False
-            if SrcCompile or (not os.path.exists(OutFile)):
+            NeedBuild = bool(SrcCompile) or (not os.path.exists(OutFile))
+            if NeedBuild:
               with open(FLink, 'w') as LccPar:
                 # Build static library
                 if StaticLib:
@@ -2546,47 +2985,7 @@ if __name__ == '__main__':
                     for o in ObjLink:
                       LccPar.write('{0} '.format(o))
                   else:
-                    ModSeek = []
-                    ModSeek.append(IntDir)
-                    if CData.get(LIB_DIR, {}):
-                      for v in CData[LIB_DIR]:
-                        ModSeek.append(FixSlash(MacroResolve(v.strip())))
-                    for Ml in ModList:
-                      MOk = False
-                      for Ms in ModSeek:
-                        Mfile = os.path.join(Ms, Ml)
-                        if os.path.isfile(Mfile):
-                          if (Mfile.endswith('.a')):
-                            ADir = os.path.join(IntDir, Ml)
-                            if os.path.exists(ADir):
-                              shutil.rmtree(ADir)
-                            Mkd(ADir)
-                            CDir = os.path.abspath(os.getcwd())
-                            os.chdir(ADir)
-                            if OsCmd('"{0}" x {1}'.format(AR, Mfile)) == 0:
-                              if OsCmd('"{0}" t {1}'.format(AR, Mfile)) == 0:
-                                for o in OsResp.split('\n'):
-                                  if len(o) > 0:
-                                    MExt = os.path.join(ADir, o)
-                                    if os.path.isfile(MExt):
-                                      LccPar.write('{0} '.format(MExt))
-                                    else:
-                                      print (Fore.YELLOW + 'Bad module [' + o + "] extracted from " + Ml + " !")
-                            os.chdir(CDir)
-                          else:
-                            LccPar.write('{0} '.format(Mfile))
-                          MOk = True
-                          break
-                        else:
-                          for Ol in ObjLink:
-                            if Ol == Mfile:
-                              LccPar.write('{0} '.format(Mfile))
-                              MOk = True
-                              break
-                          if MOk:
-                            break
-                      if not MOk:
-                        print (Fore.YELLOW + 'Module [' + Ml + "] not found!")
+                    WriteGenlibModules(LccPar, CData, ModList, ObjLink)
                 else:
                   # Link parameters
                   if CData.get(COMMON, {}):
@@ -2626,28 +3025,27 @@ if __name__ == '__main__':
                   # Library Files
                   if CData.get(LIB, {}):
                     for v in CData[LIB]:
-                      LccPar.write('-l{0} '.format(MacroResolve(v.strip())))
+                      WriteLibFlag(LccPar, v)
                   if PkgCfg['Lib']:
                     for v in PkgCfg['Lib']:
-                      LccPar.write('-l{0} '.format(v))
+                      WriteLibFlag(LccPar, v)
                   # Runtime library path
                   if CData.get(RTLIB_DIR, {}):
                     for v in CData[RTLIB_DIR]:
                       LccPar.write('-Wl,-rpath,{0} '.format(MacroResolve(v.strip())))
 
-            if os.path.exists(Fcompile) or os.path.exists(Fcompile2) or os.path.exists(FLink):
+            if NeedBuild:
               print ('(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
               print (Fore.MAGENTA + 'Building...')
               tmrCounter = timer()
               os.chdir(IntDir)
               Ok = 0
-              print (Fore.YELLOW + 'Emcc is compiling sources...')
-              if os.path.exists(Fcompile):
-                Ok = OsCmd('"{0}" @{1}'.format(BuildCmd[0], Fcompile))
-                OsList(True)
-              if os.path.exists(Fcompile2) and (Ok == 0):
-                Ok = OsCmd('"{0}" @{1}'.format(BuildCmd[1], Fcompile2))
-                OsList(True)
+              if ECCFiles or EPPFiles:
+                print (Fore.YELLOW + 'Emcc is compiling sources...')
+              if os.path.exists(Fcompile) and ECCFiles:
+                Ok = CompileUnixSources(BuildCmd[0], Fcompile, ECCFiles, ObjMap, use_pipe=False)
+              if os.path.exists(Fcompile2) and EPPFiles and (Ok == 0):
+                Ok = CompileUnixSources(BuildCmd[1], Fcompile2, EPPFiles, ObjMap, use_pipe=False)
               if os.path.exists(FLink) and (Ok == 0):
                 if StaticLib:
                   print (Fore.YELLOW + 'Emcc is linking the library...')
@@ -2681,14 +3079,313 @@ if __name__ == '__main__':
             else:
               print (Back.YELLOW + ' ' + Fore.YELLOW + Back.RESET + ' Nothing to build. ' + Fore.RESET + '(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
               Ret = 0
-            if args.run and os.path.exists(OutFile):
-              print (Fore.MAGENTA + 'Running...')
-              print (OutFile)
-              OsCmd(FixSlash(OutFile) + '\n', False)
+            if args.run and (Ret == 0) and os.path.exists(OutFile):
+              # WASM/html is not a native binary; prefer host for web products
+              if OutFile.lower().endswith(('.html', '.js', '.wasm')):
+                print(Fore.YELLOW + 'Use "host" command to serve EMCC output in a browser.')
+              else:
+                RunOutput(CData, OutFile)
           else:
             print (Fore.WHITE + Back.RED + 'Missing building tools!')
         else:
-          print (Fore.WHITE + Back.RED + 'No Clang compiler found!')
+          print (Fore.WHITE + Back.RED + 'No Emcc compiler found!')
+
+      #                     === ANDROID ===
+      elif Mode == MODE_ANDROID:
+        print (Fore.GREEN + '-= Android SDK =-')
+        print (Fore.CYAN + '[' + Command + ' ' + Platform + ' ' + Configuration + ']')
+        ToolLcc = FixSlash(MacroResolve(CData[TOOL_DIR].get(LCC, '')))
+        ToolLpp = FixSlash(MacroResolve(CData[TOOL_DIR].get(LPP, '')))
+        ToolAr = FixSlash(MacroResolve(CData[TOOL_DIR].get(AR, '')))
+        ToolAapt = FixSlash(MacroResolve(CData[TOOL_DIR].get(AT_AAPT, '')))
+        ToolJavac = FixSlash(MacroResolve(CData[TOOL_DIR].get(JAVAC, '')))
+        ToolD8 = FixSlash(MacroResolve(CData[TOOL_DIR].get(AT_D8, '')))
+        ToolZipAlign = FixSlash(MacroResolve(CData[TOOL_DIR].get(AT_ZIPALIGN, '')))
+        ToolApkSigner = FixSlash(MacroResolve(CData[TOOL_DIR].get(AT_APKSIGNER, '')))
+        print (Fore.MAGENTA + 'CppMagic is preparing the arguments...')
+        tmrCounter = timer()
+
+        #Incremental build
+        SrcCompile = {}
+        LCCFiles = []
+        LPPFiles = []
+        ObjLink = []
+        ObjMap = {}
+        os.chdir(IntDir)
+        ListSource(CData, Rebuild, SrcCompile, ObjLink, ObjMap)
+        os.chdir(TmpDir)
+        PkgCfg = PkgConfig(CData)
+
+        for s in SrcCompile:
+          if SrcCompile[s] == 0:
+            LCCFiles.append(s)
+          else:
+            LPPFiles.append(s)
+        AllC = [s for s in ObjMap if s.lower().endswith('.c')]
+        AllCpp = [s for s in ObjMap if s not in AllC]
+        if AllC:
+          with open(Fcompile, 'w') as LccPar:
+            WriteUnixCompileFlags(LccPar, CData, LCC, PkgCfg)
+        if AllCpp:
+          with open(Fcompile2, 'w') as LccPar:
+            WriteUnixCompileFlags(LccPar, CData, LPP, PkgCfg)
+        cc_entries = []
+        if AllC and os.path.exists(Fcompile):
+          cc_entries.extend(BuildCompileCommandEntries(ToolLcc, Fcompile, {s: ObjMap[s] for s in AllC}, True))
+        if AllCpp and os.path.exists(Fcompile2):
+          cc_entries.extend(BuildCompileCommandEntries(ToolLpp, Fcompile2, {s: ObjMap[s] for s in AllCpp}, True))
+        WriteCompileCommands(cc_entries)
+
+        StaticLib = IsStaticLib(CData)
+        if StaticLib:
+          OutFile = NormalizeUnixStaticLib(OutFile)
+
+        NeedBuild = bool(SrcCompile) or (not os.path.exists(OutFile))
+        if NeedBuild:
+          with open(FLink, 'w') as LccPar:
+            # Build static library
+            if StaticLib:
+              print ('Modules will be archived (static lib):')
+              if (CData.get(COMMON, {}) and (AR in CData[COMMON])):
+                for v in CData[COMMON].get(AR, []):
+                  LccPar.write('{0} '.format(v.strip()))
+              if CData.get(Platform, {}) and CData[Platform].get(Configuration, {}) and (AR in CData[Platform][Configuration]):
+                for v in CData[Platform][Configuration].get(AR, []):
+                  LccPar.write('{0} '.format(v.strip()))
+              LccPar.write('{0} '.format(OutFile))
+              CustomMods = False
+              ModList = []
+              if (CData.get(COMMON, {}) and (GENLIB in CData[COMMON])):
+                CustomMods = True
+                for m in CData[COMMON].get(GENLIB, []):
+                  ModList.append(m)
+              if CData.get(Platform, {}) and CData[Platform].get(Configuration, {}) and (GENLIB in CData[Platform][Configuration]):
+                CustomMods = True
+                for m in CData[Platform][Configuration].get(GENLIB, []):
+                  ModList.append(m)
+              if not CustomMods:
+                for o in ObjLink:
+                  LccPar.write('{0} '.format(o))
+              else:
+                WriteGenlibModules(LccPar, CData, ModList, ObjLink)
+            else:
+              # Link parameters
+              if CData.get(COMMON, {}):
+                for v in CData[COMMON].get(LINK, {}):
+                  Tmp = MacroResolve(v.strip()).strip()
+                  if Tmp.startswith('-o'):
+                    OutPath = os.path.dirname(Tmp[2:])
+                    Mkd(OutPath)
+                  LccPar.write('{0} '.format(Tmp))
+              if CData.get(Platform, {}) and CData[Platform].get(Configuration, {}):
+                for v in CData[Platform][Configuration].get(LINK, {}):
+                  LccPar.write('{0} '.format(MacroResolve(v.strip())))
+              if PkgCfg['Lnk']:
+                for v in PkgCfg['Lnk']:
+                  LccPar.write('{0} '.format(v))
+              # Library Path
+              if CData.get(LIB_DIR, {}):
+                for v in CData[LIB_DIR]:
+                  LccPar.write('-L{0} '.format(FixSlash(MacroResolve(v.strip()))))
+              if PkgCfg['Lpt']:
+                for v in PkgCfg['Lpt']:
+                  LccPar.write('-L{0} '.format(v))
+              # Object Files
+              for o in ObjLink:
+                LccPar.write('{0} '.format(o))
+              # Library Files
+              if CData.get(LIB, {}):
+                for v in CData[LIB]:
+                  WriteLibFlag(LccPar, v)
+              if PkgCfg['Lib']:
+                for v in PkgCfg['Lib']:
+                  WriteLibFlag(LccPar, v)
+              # Runtime library path
+              if CData.get(RTLIB_DIR, {}):
+                for v in CData[RTLIB_DIR]:
+                  LccPar.write('-Wl,-rpath,{0} '.format(MacroResolve(v.strip())))
+
+        if NeedBuild:
+          print ('(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
+          print (Fore.MAGENTA + 'Building...')
+          tmrCounter = timer()
+          os.chdir(IntDir)
+          Ok = 0
+          if LCCFiles or LPPFiles:
+            print (Fore.YELLOW + 'Android Clang is compiling sources...')
+          if os.path.exists(Fcompile) and LCCFiles:
+            Ok = CompileUnixSources(ToolLcc, Fcompile, LCCFiles, ObjMap, use_pipe=True)
+          if os.path.exists(Fcompile2) and LPPFiles and (Ok == 0):
+            Ok = CompileUnixSources(ToolLpp, Fcompile2, LPPFiles, ObjMap, use_pipe=True)
+          if os.path.exists(FLink) and (Ok == 0):
+            if StaticLib:
+              print (Fore.YELLOW + 'Android Clang is linking the library...')
+              if len(ToolAr) > 1:
+                Ok = OsCmd('"{0}" @"{1}"'.format(ToolAr, FLink))
+                OsList(True)
+              else:
+                print (Fore.YELLOW + 'No AR command found to link statically!')
+                Ok =1
+            else:
+              print (Fore.YELLOW + 'Android Clang is linking the binary application...')
+              Ok = OsCmd('"{0}" @"{1}"'.format(ToolLpp, FLink))
+              OsList(True)
+          if Ok > 0:
+            DumpMessages()
+            print (Back.RED + ' ' + Fore.RED + Back.RESET + ' Build error! ' + Fore.RESET + '(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
+          else:
+            print (Back.GREEN + ' ' + Fore.GREEN + Back.RESET + ' Build Ok. ' + Fore.RESET + '(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
+            Ret = 0
+        else:
+          print (Back.YELLOW + ' ' + Fore.YELLOW + Back.RESET + ' Nothing to build. ' + Fore.RESET + '(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
+          Ret = 0
+
+        if Ret == 0: # Android Package APK
+          tmrCounter = timer()
+          print (Fore.MAGENTA + 'Android package genetarion.')
+
+          def PrepDir(dpath: str | Path) -> None:
+            DPath = Path(dpath)
+            Mkd(DPath)
+            for item in DPath.iterdir():
+              if item.is_dir() and not item.is_symlink():
+                shutil.rmtree(item)
+              else:
+                item.unlink()
+          def PrepFile(fpath: str | Path) -> None:
+            FPath = Path(fpath)
+            if FPath.is_file():
+              os.remove(FPath)
+
+          DBack = os.getcwd()
+          ResComp = f'{IntDir}/res-compiled'
+          FManifest = f'{ProjectDir}/AndroidManifest.xml'
+          FApkBase = f'{IntDir}/base.apk'
+          JavaGen = f'{IntDir}/gen'
+          BuildClasses = f'{IntDir}/classes'
+          PackageName, ActivityName = AndroidManifest(FManifest)
+          PackageDir = PackageName.replace('.', '/')
+          DexDir = f'{IntDir}/dex'
+          FApkUnsigned = f'{IntDir}/unsigned.apk'
+          FApkAligned = f'{IntDir}/aligned.apk'
+          FApk = f'{OutDir}/{ProjectName}.apk'
+
+          GenAPK = True
+          if (not Rebuild) and os.path.exists(FApk):
+            GenAPK = False
+            if CData.get(COMMON, {}):
+              for v in CData[COMMON].get(LINK, {}):
+                Tmp = MacroResolve(v.strip()).strip()
+                if Tmp.startswith('-o'):
+                  if os.path.getmtime(Tmp[2:]) > os.path.getmtime(FApk):
+                    GenAPK = True
+                    break
+            # TODO: Check for other files generated on packaging.
+
+          if GenAPK:
+            print (Fore.YELLOW + 'Android Asset Packaging Tool is compiling resources...')
+            PrepDir(ResComp)
+            PrepDir(JavaGen)
+            PrepDir(BuildClasses)
+            PrepDir(DexDir)
+            PrepFile(FApkBase)
+            PrepFile(FApkUnsigned)
+            PrepFile(FApkAligned)
+            PrepFile(FApk)
+
+            Ok = OsCmd(f'"{ToolAapt}" compile --dir "{AndroidResources}" -o {ResComp}')
+            if Ok == 0: # Asset Pack
+              print (Fore.YELLOW + 'Android Asset Packaging Tool is linking resources and manifest...')
+              AaptLink = (
+                f'"{ToolAapt}" link -I "{AndroidPlatform}" --manifest "{FManifest}" '
+                f'--min-sdk-version {AndroidAPILevel} --target-sdk-version {AndroidSDKVersion} '
+                f'--java {JavaGen} -o {FApkBase}'
+              )
+              for FFlat in Path(ResComp).iterdir():
+                if FFlat.is_file() and FFlat.suffix == '.flat':
+                  AaptLink += f' {ResComp}/*.flat'
+                  break
+              Ok = OsCmd(AaptLink)
+
+            if Ok == 0: # Java Compile
+              print (Fore.YELLOW + 'Compiling Java sources...')
+              JDebug = '-g:none'
+              if Configuration == DEBUG:
+                JDebug = '-g'
+              Javac = (
+                f'"{ToolJavac}" {JDebug} -source 17 -target 17 -classpath "{AndroidPlatform}" '
+                f'-d "{BuildClasses}" "{ProjectDir}/src/java/{PackageDir}/MainActivity.java" '
+              )
+              Tmp = f'{JavaGen}/{PackageDir}/R.java'
+              if Path(Tmp).is_file():
+                Javac += ' ' + Tmp
+              Ok = OsCmd(Javac)
+
+            if Ok == 0: # Generate Dex
+              print (Fore.YELLOW + 'Generating classes.dex (d8)...')
+              D8Debug = '--release'
+              if Configuration == DEBUG:
+                D8Debug = '--debug'
+              D8 = (
+                f'"{ToolD8}" {D8Debug} --lib "{AndroidPlatform}" --output "{DexDir}" '
+                f'"{BuildClasses}/{PackageDir}"/*.class'
+              )
+              Ok = OsCmd(D8)
+
+            if Ok == 0: # Assemble APK
+              print (Fore.YELLOW + 'Assembling APK...')
+              shutil.copyfile(FApkBase, FApkUnsigned)
+              os.chdir(DexDir)
+              Ok = OsCmd(f'zip -j {FApkUnsigned} classes.dex')
+              if Ok == 0:
+                os.chdir(IntDir)
+                Ok = OsCmd(f'zip -r {FApkUnsigned} lib/')
+              os.chdir(DBack)
+
+            if Ok == 0: # Align APK
+              print (Fore.YELLOW + 'Aligning (zipalign)...')
+              ZipAlign = (
+                f'"{ToolZipAlign}" -P 16 -f 4 "{FApkUnsigned}" "{FApkAligned}"'
+              )
+              Ok = OsCmd(ZipAlign)
+
+            if Ok == 0: # Sign APK
+              print (Fore.YELLOW + 'Signing up (apksigner)...')
+              ApkSigner = (
+                f'"{ToolApkSigner}" sign --ks "{AndroidKeyStore}" '
+                f'--ks-key-alias {AndroidKeyAlias} --ks-pass {AndroidKeyPassword} '
+                f'--out "{FApk}" "{FApkAligned}"'
+              )
+              Ok = OsCmd(ApkSigner)
+
+            if Ok > 0: # List Errors
+              print (Back.RED + ' ' + Fore.RED + Back.RESET + ' Packaging error! ' + Fore.RESET + '(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
+              Err = OsError.split('\n')
+              for E in Err:
+                print(E)
+              Ret = 1
+            else:
+              FWatcher = f"{TmpDir}/android_watcher.sh"
+              if os.path.exists(FWatcher):
+                os.remove(FWatcher)
+              Component = f'{PackageName}/{ActivityName}'
+
+              Bash = (f'#!/usr/bin/env bash\nset -euo pipefail\n'
+                f'{AndroidAdbPath} logcat -c\n'
+                f'echo Starting {Component}...\n'
+                f'{AndroidAdbPath} shell am start -n {Component}\n'
+                f'sleep 2\n'
+                f'{AndroidAdbPath} logcat -v color -s {AndroidLogcatOpt} DEBUG:V AndroidRuntime:E\n'
+              )
+              with open(FWatcher, 'w') as Watcher:
+                Watcher.write(Bash)
+              OsCmd(f"chmod +x {FWatcher}")
+              print (Back.GREEN + ' ' + Fore.GREEN + Back.RESET + ' Package generation Ok. ' + Fore.RESET + '(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
+              Ret = 0
+          else:
+            print (Back.YELLOW + ' ' + Fore.YELLOW + Back.RESET + ' No package generarion needed. ' + Fore.RESET + '(Elapsed {:.1f}s)'.format(timer() - tmrCounter))
+            Ret = 0
+
 
   elif Command == CMD_INSTALL: # --== INSTALL ==--
     print (Fore.MAGENTA + 'Installing...')
@@ -2708,85 +3405,94 @@ if __name__ == '__main__':
     print (Fore.CYAN + '[' + Mode + ' ' + Platform + ' ' + Configuration + ']')
     Ok = False
     CData = MakeEnv(CheckConfig(False))
-    if len(CData) > 0:
-      if PrjJsonLoaded:
-        if CData.get(INSTALL, {}):
-          if CData[INSTALL].get(PREFIX, {}) and (CData[INSTALL][PREFIX] != ''):
-            if CData[INSTALL].get(OUTPUT, {}) and CData[INSTALL][OUTPUT]:
-              Ok = True
+
+    if Mode == MODE_ANDROID:
+      Ret = 1
+      FApk = f'{OutDir}/{ProjectName}.apk'
+      if os.path.exists(FApk):
+        Ret = ADB_Install(FApk)
+      else:
+        print (Fore.RED + f'Android APK [{FApk}] not found.')
+    else:
+      if len(CData) > 0:
+        if PrjJsonLoaded:
+
+          if CData.get(INSTALL, {}):
+            if CData[INSTALL].get(PREFIX, {}) and (CData[INSTALL][PREFIX] != ''):
+              if CData[INSTALL].get(OUTPUT, {}) and CData[INSTALL][OUTPUT]:
+                Ok = True
+              else:
+                print(Fore.RED + 'No output options available for install.' + Fore.RESET)
+                exit(1)
             else:
-              print(Fore.RED + 'No output options available for install.' + Fore.RESET)
+              print(Fore.RED + 'No prefix options available for install.' + Fore.RESET)
               exit(1)
           else:
-            print(Fore.RED + 'No prefix options available for install.' + Fore.RESET)
+            print(Fore.RED + 'No install options available.' + Fore.RESET)
             exit(1)
+
         else:
-          print(Fore.RED + 'No install options available.' + Fore.RESET)
+          print(Fore.RED + 'Cannot proceed without a project configuration file.' + Fore.RESET)
           exit(1)
       else:
-        print(Fore.RED + 'Cannot proceed without a project configuration file.' + Fore.RESET)
+        print(Fore.RED + 'Cannot proceed with bad or empty configuration file.' + Fore.RESET)
         exit(1)
-    else:
-      print(Fore.RED + 'Cannot proceed with bad or empty configuration file.' + Fore.RESET)
-      exit(1)
-    if Ok:
-      Prefix = os.path.abspath(MacroResolve(CData[INSTALL][PREFIX].strip()))
-      Output = []
-      for o in CData[INSTALL][OUTPUT]:
-        if o.get('sub_dir', {}) and (o['sub_dir'] != ''):
-          ToPath = os.path.join(Prefix, MacroResolve(o['sub_dir'].strip()))
-          if o.get('files', {}) and o['files']:
-            for f in o['files']:
-              FromFile = f.strip()
-              if FromFile != '':
-                FromFile = MacroResolve(FromFile)
-                ToFile = os.path.basename(FromFile)
-                ToFile = os.path.join(ToPath, ToFile)
-                Otp = {}
-                Otp['FFrom'] = FromFile
-                Otp['FTo'] = ToFile
-                Output.append(Otp)
+
+      if Ok:
+        Prefix = os.path.abspath(MacroResolve(CData[INSTALL][PREFIX].strip()))
+        Output = []
+        for o in CData[INSTALL][OUTPUT]:
+          if o.get('sub_dir', {}) and (o['sub_dir'] != ''):
+            ToPath = os.path.join(Prefix, MacroResolve(o['sub_dir'].strip()))
+            if o.get('files', {}) and o['files']:
+              for f in o['files']:
+                FromFile = f.strip()
+                if FromFile != '':
+                  FromFile = MacroResolve(FromFile)
+                  ToFile = os.path.basename(FromFile)
+                  ToFile = os.path.join(ToPath, ToFile)
+                  Otp = {}
+                  Otp['FFrom'] = FromFile
+                  Otp['FTo'] = ToFile
+                  Output.append(Otp)
+            else:
+              print(Fore.RED + 'No files option available.' + Fore.RESET)
+              exit(1)
           else:
-            print(Fore.RED + 'No files option available.' + Fore.RESET)
+            print(Fore.RED + 'No subdir option available.' + Fore.RESET)
             exit(1)
+        if not os.path.exists(Prefix):
+          os.makedirs(Prefix)
+        if os.path.exists(Prefix):
+          print('Installing on ' + Fore.YELLOW + Prefix)
+          Count = 0
+          for o in Output:
+            if os.path.exists(o['FFrom']):
+              OPath = os.path.dirname(o['FTo'])
+              if not os.path.exists(OPath):
+                os.makedirs(OPath)
+              shutil.copyfile(o['FFrom'], o['FTo'])
+              print('  ' + o['FFrom'] + ' -> ' + Fore.YELLOW + o['FTo'])
+              Count += 1
+            else:
+              print('  ' + o['FFrom'] + Fore.RED + ' ( NOT FOUND )')
+          print (Fore.YELLOW + '{0} files copied.'.format(Count))
+          Ret = 0
         else:
-          print(Fore.RED + 'No subdir option available.' + Fore.RESET)
+          print(Fore.RED + 'Cannot create destination install path (prefix).' + Fore.RESET + '[' + ToPath + ']')
           exit(1)
-      if not os.path.exists(Prefix):
-        os.makedirs(Prefix)
-      if os.path.exists(Prefix):
-        print('Installing on ' + Fore.YELLOW + Prefix)
-        Count = 0
-        for o in Output:
-          if os.path.exists(o['FFrom']):
-            OPath = os.path.dirname(o['FTo'])
-            if not os.path.exists(OPath):
-              os.makedirs(OPath)
-            shutil.copyfile(o['FFrom'], o['FTo'])
-            print('  ' + o['FFrom'] + ' -> ' + Fore.YELLOW + o['FTo'])
-            Count += 1
-          else:
-            print('  ' + o['FFrom'] + Fore.RED + ' ( NOT FOUND )')
-        print (Fore.YELLOW + '{0} files copied.'.format(Count))
-        Ret = 0
-      else:
-        print(Fore.RED + 'Cannot create destination install path (prefix).' + Fore.RESET + '[' + ToPath + ']')
-        exit(1)
 
   elif Command == CMD_HOST:
     HDir = args.hostdir
     if not HDir:
       HDir = os.getcwd()
-    HPort = int(args.hostport)
-    if not HPort:
-      HPort = 8080
+    HPort = int(args.hostport) if args.hostport else 8080
     SPage = args.startpage
     if not SPage:
       SPage = 'index.html'
     Url = 'http://127.0.0.1:' + str(HPort) + '/' + SPage
     class Handler(http.server.SimpleHTTPRequestHandler):
       def __init__(self, *args, **kwargs):
-        self.path = SPage
         super().__init__(*args, directory=HDir, **kwargs)
     with socketserver.TCPServer(("", HPort), Handler) as httpd:
       print('Starting http server...')
@@ -2796,6 +3502,7 @@ if __name__ == '__main__':
 
   else:
     print ('Invalid command ' + Fore.YELLOW + Command)
+
   print ('Total Time {:.1f}s'.format(timer() - tmrProcess))
   if (Ret == 0):
     if PubDir:
